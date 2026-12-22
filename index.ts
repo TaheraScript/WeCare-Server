@@ -4294,6 +4294,1062 @@ departmentsRouter.delete(
   deleteDepartment,
 );
 
+const consultationObjectIdSchema = z
+  .string()
+  .trim()
+  .refine((value) => mongoose.isValidObjectId(value), 'Invalid id');
+
+const followUpDateSchema = z
+  .string()
+  .trim()
+  .refine(
+    (value) => !Number.isNaN(Date.parse(value)),
+    'Invalid follow-up date',
+  )
+  .transform((value) => new Date(value))
+  .nullable()
+  .optional();
+
+const consultationCreateSchema = z
+  .object({
+    appointmentId: consultationObjectIdSchema.optional(),
+    appointment: consultationObjectIdSchema.optional(),
+    chiefComplaint: z.string().trim().max(1000).nullable().optional(),
+    symptoms: z.string().trim().max(1000).nullable().optional(),
+    diagnosis: z.string().trim().min(2).max(2000),
+    notes: z.string().trim().min(2).max(5000),
+    followUpDate: followUpDateSchema,
+  })
+  .refine((data) => Boolean(data.appointmentId ?? data.appointment), {
+    message: 'appointmentId is required',
+  });
+
+const consultationUpdateSchema = z
+  .object({
+    chiefComplaint: z.string().trim().max(1000).nullable().optional(),
+    symptoms: z.string().trim().max(1000).nullable().optional(),
+    diagnosis: z.string().trim().min(2).max(2000).optional(),
+    notes: z.string().trim().min(2).max(5000).optional(),
+    followUpDate: followUpDateSchema,
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one consultation field is required',
+  });
+
+const medicationInputSchema = z
+  .object({
+    name: z.string().trim().min(1).max(150),
+    dosage: z.string().trim().min(1).max(100),
+    frequency: z.string().trim().min(1).max(100),
+    duration: z.string().trim().min(1).max(100),
+    instructions: z.string().trim().max(300).nullable().optional(),
+  })
+  .strict();
+
+const prescriptionCreateSchema = z
+  .object({
+    appointmentId: consultationObjectIdSchema.optional(),
+    appointment: consultationObjectIdSchema.optional(),
+    medications: z.array(medicationInputSchema).min(1).optional(),
+    medicines: z.array(medicationInputSchema).min(1).optional(),
+    notes: z.string().trim().max(2000).nullable().optional(),
+  })
+  .refine((data) => Boolean(data.appointmentId ?? data.appointment), {
+    message: 'appointmentId is required',
+  })
+  .refine(
+    (data) =>
+      (data.medications?.length ?? 0) > 0 ||
+      (data.medicines?.length ?? 0) > 0,
+    { message: 'At least one medication is required' },
+  );
+
+const prescriptionUpdateSchema = z
+  .object({
+    medications: z.array(medicationInputSchema).min(1).optional(),
+    medicines: z.array(medicationInputSchema).min(1).optional(),
+    notes: z.string().trim().max(2000).nullable().optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one prescription field is required',
+  });
+
+function serializeConsultationNote(note: Record<string, unknown>) {
+  return {
+    id: String(note._id),
+    appointment: note.appointment ? String(note.appointment) : null,
+    patient: note.patient ? String(note.patient) : null,
+    doctor: note.doctor ? String(note.doctor) : null,
+    chiefComplaint: note.chiefComplaint ?? null,
+    symptoms: note.chiefComplaint ?? null,
+    diagnosis: note.diagnosis ?? null,
+    notes: note.notes ?? null,
+    followUpDate: note.followUpDate ?? null,
+    createdAt: note.createdAt ?? null,
+    updatedAt: note.updatedAt ?? null,
+  };
+}
+
+function serializePrescription(prescription: Record<string, unknown>) {
+  const medications = Array.isArray(prescription.medications)
+    ? (prescription.medications as Record<string, unknown>[]).map(
+        (medication) => ({
+          name: medication.name ?? null,
+          dosage: medication.dosage ?? null,
+          frequency: medication.frequency ?? null,
+          duration: medication.duration ?? null,
+          instructions: medication.instructions ?? null,
+        }),
+      )
+    : [];
+
+  return {
+    id: String(prescription._id),
+    appointment: prescription.appointment
+      ? String(prescription.appointment)
+      : null,
+    patient: prescription.patient ? String(prescription.patient) : null,
+    doctor: prescription.doctor ? String(prescription.doctor) : null,
+    medications,
+    medicines: medications,
+    notes: prescription.notes ?? null,
+    createdAt: prescription.createdAt ?? null,
+    updatedAt: prescription.updatedAt ?? null,
+  };
+}
+
+async function resolveOperatorAppointment(
+  req: Request,
+  appointmentIdRaw: unknown,
+) {
+  if (
+    typeof appointmentIdRaw !== 'string' ||
+    !mongoose.isValidObjectId(appointmentIdRaw)
+  ) {
+    throw httpError(400, 'Invalid appointment id');
+  }
+
+  const appointment = await AppointmentModel.findById(
+    appointmentIdRaw,
+  ).lean();
+  if (!appointment) {
+    throw httpError(404, 'Appointment not found');
+  }
+
+  const doctor = await getSessionDoctorProfile(req);
+  if (String(appointment.doctor) !== String(doctor._id)) {
+    throw httpError(
+      403,
+      'You do not have permission to manage this appointment',
+    );
+  }
+
+  if (appointment.status === 'cancelled') {
+    throw httpError(
+      400,
+      'Records cannot be added to a cancelled appointment',
+    );
+  }
+
+  return { doctor, appointment };
+}
+
+async function loadConsultationNote(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid consultation id'));
+      return;
+    }
+
+    const note = await ConsultationNoteModel.findById(id).lean();
+    if (!note) {
+      next(httpError(404, 'Consultation note not found'));
+      return;
+    }
+
+    res.locals.consultation = note;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function requireConsultationAccess(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    if (!req.user) {
+      next(httpError(401, 'Authentication required'));
+      return;
+    }
+
+    const note = res.locals.consultation as
+      | { patient?: unknown; doctor?: unknown }
+      | undefined;
+    if (!note) {
+      next(httpError(404, 'Consultation note not found'));
+      return;
+    }
+
+    if (req.user.role === 'admin') {
+      next();
+      return;
+    }
+
+    if (req.user.role === 'patient') {
+      if (String(note.patient) !== req.user.id) {
+        next(
+          httpError(
+            403,
+            'You do not have permission to access this consultation note',
+          ),
+        );
+        return;
+      }
+      next();
+      return;
+    }
+
+    if (req.user.role === 'operator') {
+      const doctor = await getSessionDoctorProfile(req);
+      if (String(note.doctor) !== String(doctor._id)) {
+        next(
+          httpError(
+            403,
+            'You do not have permission to access this consultation note',
+          ),
+        );
+        return;
+      }
+      next();
+      return;
+    }
+
+    next(httpError(403, 'Insufficient permissions'));
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function loadPrescription(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid prescription id'));
+      return;
+    }
+
+    const prescription = await PrescriptionModel.findById(id).lean();
+    if (!prescription) {
+      next(httpError(404, 'Prescription not found'));
+      return;
+    }
+
+    res.locals.prescription = prescription;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function requirePrescriptionAccess(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    if (!req.user) {
+      next(httpError(401, 'Authentication required'));
+      return;
+    }
+
+    const prescription = res.locals.prescription as
+      | { patient?: unknown; doctor?: unknown }
+      | undefined;
+    if (!prescription) {
+      next(httpError(404, 'Prescription not found'));
+      return;
+    }
+
+    if (req.user.role === 'admin') {
+      next();
+      return;
+    }
+
+    if (req.user.role === 'patient') {
+      if (String(prescription.patient) !== req.user.id) {
+        next(
+          httpError(
+            403,
+            'You do not have permission to access this prescription',
+          ),
+        );
+        return;
+      }
+      next();
+      return;
+    }
+
+    if (req.user.role === 'operator') {
+      const doctor = await getSessionDoctorProfile(req);
+      if (String(prescription.doctor) !== String(doctor._id)) {
+        next(
+          httpError(
+            403,
+            'You do not have permission to access this prescription',
+          ),
+        );
+        return;
+      }
+      next();
+      return;
+    }
+
+    next(httpError(403, 'Insufficient permissions'));
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function listConsultationNotes(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const user = req.user!;
+    const filter: mongoose.QueryFilter<ConsultationNote> = {};
+
+    if (user.role === 'patient') {
+      filter.patient = new mongoose.Types.ObjectId(user.id);
+    } else if (user.role === 'operator') {
+      const doctor = await getSessionDoctorProfile(req);
+      filter.doctor = new mongoose.Types.ObjectId(String(doctor._id));
+    }
+
+    const appointmentFilter = getQueryString(
+      req.query.appointment ?? req.query.appointmentId,
+    );
+    if (appointmentFilter !== undefined) {
+      if (!mongoose.isValidObjectId(appointmentFilter)) {
+        next(httpError(400, 'Invalid appointment id'));
+        return;
+      }
+      filter.appointment = new mongoose.Types.ObjectId(appointmentFilter);
+    }
+
+    const patientFilter = getQueryString(
+      req.query.patient ?? req.query.patientId,
+    );
+    if (patientFilter !== undefined) {
+      if (!mongoose.isValidObjectId(patientFilter)) {
+        next(httpError(400, 'Invalid patient id'));
+        return;
+      }
+      if (user.role === 'patient' && patientFilter !== user.id) {
+        next(httpError(403, 'You can only view your own consultation records'));
+        return;
+      }
+      filter.patient = new mongoose.Types.ObjectId(patientFilter);
+    }
+
+    const consultations = await ConsultationNoteModel.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
+    const serialized = consultations.map((note) =>
+      serializeConsultationNote(note as unknown as Record<string, unknown>),
+    );
+
+    res.status(200).json({
+      success: true,
+      count: serialized.length,
+      consultations: serialized,
+      consultationNotes: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function listPrescriptions(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const user = req.user!;
+    const filter: mongoose.QueryFilter<Prescription> = {};
+
+    if (user.role === 'patient') {
+      filter.patient = new mongoose.Types.ObjectId(user.id);
+    } else if (user.role === 'operator') {
+      const doctor = await getSessionDoctorProfile(req);
+      filter.doctor = new mongoose.Types.ObjectId(String(doctor._id));
+    }
+
+    const appointmentFilter = getQueryString(
+      req.query.appointment ?? req.query.appointmentId,
+    );
+    if (appointmentFilter !== undefined) {
+      if (!mongoose.isValidObjectId(appointmentFilter)) {
+        next(httpError(400, 'Invalid appointment id'));
+        return;
+      }
+      filter.appointment = new mongoose.Types.ObjectId(appointmentFilter);
+    }
+
+    const patientFilter = getQueryString(
+      req.query.patient ?? req.query.patientId,
+    );
+    if (patientFilter !== undefined) {
+      if (!mongoose.isValidObjectId(patientFilter)) {
+        next(httpError(400, 'Invalid patient id'));
+        return;
+      }
+      if (user.role === 'patient' && patientFilter !== user.id) {
+        next(httpError(403, 'You can only view your own prescriptions'));
+        return;
+      }
+      filter.patient = new mongoose.Types.ObjectId(patientFilter);
+    }
+
+    const prescriptions = await PrescriptionModel.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: prescriptions.length,
+      prescriptions: prescriptions.map((prescription) =>
+        serializePrescription(
+          prescription as unknown as Record<string, unknown>,
+        ),
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function createConsultationNote(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const { doctor, appointment } = await resolveOperatorAppointment(
+      req,
+      body.appointmentId ?? body.appointment,
+    );
+
+    const existing = await ConsultationNoteModel.exists({
+      appointment: appointment._id,
+    });
+    if (existing) {
+      next(
+        httpError(
+          409,
+          'A consultation note already exists for this appointment',
+        ),
+      );
+      return;
+    }
+
+    const payload: Record<string, unknown> = {
+      appointment: new mongoose.Types.ObjectId(String(appointment._id)),
+      doctor: new mongoose.Types.ObjectId(String(doctor._id)),
+      patient: new mongoose.Types.ObjectId(String(appointment.patient)),
+      diagnosis: body.diagnosis,
+      notes: body.notes,
+    };
+
+    const chiefComplaint =
+      body.chiefComplaint !== undefined ? body.chiefComplaint : body.symptoms;
+    if (chiefComplaint !== undefined) {
+      payload.chiefComplaint = chiefComplaint;
+    }
+    if (body.followUpDate !== undefined) {
+      payload.followUpDate = body.followUpDate;
+    }
+
+    const note = await ConsultationNoteModel.create(
+      payload as unknown as Partial<ConsultationNote>,
+    );
+    const serialized = serializeConsultationNote(
+      note.toObject() as unknown as Record<string, unknown>,
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Consultation note created successfully',
+      consultation: serialized,
+      consultationNote: serialized,
+    });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      next(
+        httpError(
+          409,
+          'A consultation note already exists for this appointment',
+        ),
+      );
+      return;
+    }
+    next(error);
+  }
+}
+
+async function getConsultationNote(
+  _req: Request,
+  res: Response,
+): Promise<void> {
+  const serialized = serializeConsultationNote(
+    res.locals.consultation as Record<string, unknown>,
+  );
+  res.status(200).json({
+    success: true,
+    consultation: serialized,
+    consultationNote: serialized,
+  });
+}
+
+async function updateConsultationNote(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid consultation id'));
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const updates: Record<string, unknown> = {};
+    const chiefComplaint =
+      body.chiefComplaint !== undefined ? body.chiefComplaint : body.symptoms;
+
+    if (chiefComplaint !== undefined) {
+      updates.chiefComplaint = chiefComplaint;
+    }
+    if (body.diagnosis !== undefined) {
+      updates.diagnosis = body.diagnosis;
+    }
+    if (body.notes !== undefined) {
+      updates.notes = body.notes;
+    }
+    if (body.followUpDate !== undefined) {
+      updates.followUpDate = body.followUpDate;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      next(httpError(400, 'No valid consultation fields to update'));
+      return;
+    }
+
+    const note = await ConsultationNoteModel.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    ).lean();
+
+    if (!note) {
+      next(httpError(404, 'Consultation note not found'));
+      return;
+    }
+
+    const serialized = serializeConsultationNote(
+      note as unknown as Record<string, unknown>,
+    );
+    res.status(200).json({
+      success: true,
+      message: 'Consultation note updated successfully',
+      consultation: serialized,
+      consultationNote: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function deleteConsultationNote(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid consultation id'));
+      return;
+    }
+
+    const note = await ConsultationNoteModel.findByIdAndDelete(id).lean();
+    if (!note) {
+      next(httpError(404, 'Consultation note not found'));
+      return;
+    }
+
+    const serialized = serializeConsultationNote(
+      note as unknown as Record<string, unknown>,
+    );
+    res.status(200).json({
+      success: true,
+      message: 'Consultation note deleted successfully',
+      consultation: serialized,
+      consultationNote: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+function downloadConsultationNote(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  try {
+    const note = res.locals.consultation as Record<string, unknown>;
+    const format = (getQueryString(req.query.format) ?? 'txt').toLowerCase();
+
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="consultation-note-${String(note._id)}.json"`,
+      );
+      res
+        .status(200)
+        .send(
+          JSON.stringify(serializeConsultationNote(note), null, 2),
+        );
+      return;
+    }
+
+    if (!['txt', 'text', 'md', 'markdown'].includes(format)) {
+      next(httpError(400, 'Unsupported download format'));
+      return;
+    }
+
+    const serialized = serializeConsultationNote(note);
+    const followUpDate = serialized.followUpDate
+      ? new Date(serialized.followUpDate as string | Date).toISOString()
+      : 'N/A';
+    const lines = [
+      'WeCare Consultation Note',
+      '========================',
+      `Consultation ID: ${serialized.id}`,
+      `Appointment ID: ${serialized.appointment ?? 'N/A'}`,
+      `Patient ID: ${serialized.patient ?? 'N/A'}`,
+      `Doctor ID: ${serialized.doctor ?? 'N/A'}`,
+      `Chief Complaint / Symptoms: ${serialized.chiefComplaint ?? 'N/A'}`,
+      `Diagnosis: ${serialized.diagnosis ?? 'N/A'}`,
+      `Notes: ${serialized.notes ?? 'N/A'}`,
+      `Follow-up Date: ${followUpDate}`,
+      `Created At: ${serialized.createdAt ?? 'N/A'}`,
+      `Updated At: ${serialized.updatedAt ?? 'N/A'}`,
+    ];
+
+    const isMarkdown = format === 'md' || format === 'markdown';
+    res.setHeader(
+      'Content-Type',
+      isMarkdown
+        ? 'text/markdown; charset=utf-8'
+        : 'text/plain; charset=utf-8',
+    );
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="consultation-note-${String(note._id)}.${isMarkdown ? 'md' : 'txt'}"`,
+    );
+    res.status(200).send(lines.join('\n'));
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function createPrescription(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const { doctor, appointment } = await resolveOperatorAppointment(
+      req,
+      body.appointmentId ?? body.appointment,
+    );
+
+    const existing = await PrescriptionModel.exists({
+      appointment: appointment._id,
+    });
+    if (existing) {
+      next(
+        httpError(
+          409,
+          'A prescription already exists for this appointment',
+        ),
+      );
+      return;
+    }
+
+    const medications =
+      body.medications !== undefined ? body.medications : body.medicines;
+    const payload: Record<string, unknown> = {
+      appointment: new mongoose.Types.ObjectId(String(appointment._id)),
+      doctor: new mongoose.Types.ObjectId(String(doctor._id)),
+      patient: new mongoose.Types.ObjectId(String(appointment.patient)),
+      medications,
+    };
+    if (body.notes !== undefined) {
+      payload.notes = body.notes;
+    }
+
+    const prescription = await PrescriptionModel.create(
+      payload as unknown as Partial<Prescription>,
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Prescription created successfully',
+      prescription: serializePrescription(
+        prescription.toObject() as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      next(
+        httpError(
+          409,
+          'A prescription already exists for this appointment',
+        ),
+      );
+      return;
+    }
+    next(error);
+  }
+}
+
+function getPrescription(_req: Request, res: Response): void {
+  res.status(200).json({
+    success: true,
+    prescription: serializePrescription(
+      res.locals.prescription as Record<string, unknown>,
+    ),
+  });
+}
+
+async function updatePrescription(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid prescription id'));
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const updates: Record<string, unknown> = {};
+    const medications =
+      body.medications !== undefined ? body.medications : body.medicines;
+
+    if (medications !== undefined) {
+      updates.medications = medications;
+    }
+    if (body.notes !== undefined) {
+      updates.notes = body.notes;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      next(httpError(400, 'No valid prescription fields to update'));
+      return;
+    }
+
+    const prescription = await PrescriptionModel.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    ).lean();
+
+    if (!prescription) {
+      next(httpError(404, 'Prescription not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Prescription updated successfully',
+      prescription: serializePrescription(
+        prescription as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function deletePrescription(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid prescription id'));
+      return;
+    }
+
+    const prescription = await PrescriptionModel.findByIdAndDelete(id).lean();
+    if (!prescription) {
+      next(httpError(404, 'Prescription not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Prescription deleted successfully',
+      prescription: serializePrescription(
+        prescription as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getPatientHistory(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const patientId = req.params.patientId;
+    if (
+      typeof patientId !== 'string' ||
+      !mongoose.isValidObjectId(patientId)
+    ) {
+      next(httpError(400, 'Invalid patient id'));
+      return;
+    }
+
+    const patient = await UserModel.findById(patientId)
+      .select('name email phone gender dateOfBirth address image')
+      .lean();
+    if (!patient) {
+      next(httpError(404, 'Patient not found'));
+      return;
+    }
+
+    const user = req.user!;
+    if (user.role === 'patient') {
+      if (String(patient._id) !== user.id) {
+        next(
+          httpError(
+            403,
+            'You do not have permission to access this patient history',
+          ),
+        );
+        return;
+      }
+    } else if (user.role === 'operator') {
+      const doctor = await getSessionDoctorProfile(req);
+      const related = await AppointmentModel.exists({
+        doctor: new mongoose.Types.ObjectId(String(doctor._id)),
+        patient: new mongoose.Types.ObjectId(patientId),
+      });
+      if (!related) {
+        next(
+          httpError(
+            403,
+            'You do not have permission to access this patient history',
+          ),
+        );
+        return;
+      }
+    } else if (user.role !== 'admin') {
+      next(httpError(403, 'Insufficient permissions'));
+      return;
+    }
+
+    const [appointments, consultations, prescriptions] = await Promise.all([
+      AppointmentModel.find({
+        patient: new mongoose.Types.ObjectId(patientId),
+      })
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .lean(),
+      ConsultationNoteModel.find({
+        patient: new mongoose.Types.ObjectId(patientId),
+      })
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .lean(),
+      PrescriptionModel.find({
+        patient: new mongoose.Types.ObjectId(patientId),
+      })
+        .sort({ createdAt: -1 })
+        .limit(100)
+        .lean(),
+    ]);
+
+    const serializedConsultations = consultations.map((note) =>
+      serializeConsultationNote(note as unknown as Record<string, unknown>),
+    );
+    const serializedPrescriptions = prescriptions.map((prescription) =>
+      serializePrescription(
+        prescription as unknown as Record<string, unknown>,
+      ),
+    );
+
+    const symptomLogs = [
+      ...appointments
+        .filter(
+          (appointment) =>
+            typeof appointment.reason === 'string' &&
+            appointment.reason.trim().length > 0,
+        )
+        .map((appointment) => ({
+          appointmentId: String(appointment._id),
+          source: 'appointment',
+          symptoms: appointment.reason,
+          status: appointment.status,
+          createdAt: appointment.createdAt ?? null,
+        })),
+      ...consultations
+        .filter(
+          (note) =>
+            typeof note.chiefComplaint === 'string' &&
+            note.chiefComplaint.trim().length > 0,
+        )
+        .map((note) => ({
+          consultationId: String(note._id),
+          appointmentId: String(note.appointment),
+          source: 'consultation',
+          symptoms: note.chiefComplaint,
+          diagnosis: note.diagnosis,
+          createdAt: note.createdAt ?? null,
+        })),
+    ];
+
+    res.status(200).json({
+      success: true,
+      patient: {
+        id: String(patient._id),
+        name: patient.name ?? null,
+        email: patient.email ?? null,
+        phone: patient.phone ?? null,
+        gender: patient.gender ?? null,
+        dateOfBirth: patient.dateOfBirth ?? null,
+        address: patient.address ?? null,
+        image: patient.image ?? null,
+      },
+      appointments,
+      consultations: serializedConsultations,
+      consultationNotes: serializedConsultations,
+      prescriptions: serializedPrescriptions,
+      symptomLogs,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const consultationsRouter = express.Router();
+
+consultationsRouter.use(requireAuth);
+consultationsRouter.get('/', listConsultationNotes);
+consultationsRouter.post(
+  '/',
+  requireRole('operator'),
+  validate({ body: consultationCreateSchema }),
+  createConsultationNote,
+);
+consultationsRouter.get(
+  '/:id/download',
+  loadConsultationNote,
+  requireConsultationAccess,
+  downloadConsultationNote,
+);
+consultationsRouter.get(
+  '/:id',
+  loadConsultationNote,
+  requireConsultationAccess,
+  getConsultationNote,
+);
+consultationsRouter.patch(
+  '/:id',
+  requireRole('operator', 'admin'),
+  loadConsultationNote,
+  requireConsultationAccess,
+  validate({ body: consultationUpdateSchema }),
+  updateConsultationNote,
+);
+consultationsRouter.delete(
+  '/:id',
+  requireRole('operator', 'admin'),
+  loadConsultationNote,
+  requireConsultationAccess,
+  deleteConsultationNote,
+);
+
+const prescriptionsRouter = express.Router();
+
+prescriptionsRouter.use(requireAuth);
+prescriptionsRouter.get('/', listPrescriptions);
+prescriptionsRouter.post(
+  '/',
+  requireRole('operator'),
+  validate({ body: prescriptionCreateSchema }),
+  createPrescription,
+);
+prescriptionsRouter.get(
+  '/:id',
+  loadPrescription,
+  requirePrescriptionAccess,
+  getPrescription,
+);
+prescriptionsRouter.patch(
+  '/:id',
+  requireRole('operator', 'admin'),
+  loadPrescription,
+  requirePrescriptionAccess,
+  validate({ body: prescriptionUpdateSchema }),
+  updatePrescription,
+);
+prescriptionsRouter.delete(
+  '/:id',
+  requireRole('operator', 'admin'),
+  loadPrescription,
+  requirePrescriptionAccess,
+  deletePrescription,
+);
+
+const patientHistoryRouter = express.Router();
+
+patientHistoryRouter.use(requireAuth);
+patientHistoryRouter.get('/:patientId/history', getPatientHistory);
+
 const adminRouter = express.Router();
 
 adminRouter.use(requireAuth, requireRole('admin'));
@@ -4361,6 +5417,10 @@ apiRouter.use('/profile', profileRouter);
 apiRouter.use('/doctors', doctorsRouter);
 apiRouter.use('/specialists', doctorsRouter);
 apiRouter.use('/departments', departmentsRouter);
+apiRouter.use('/consultations', consultationsRouter);
+apiRouter.use('/consultation-notes', consultationsRouter);
+apiRouter.use('/prescriptions', prescriptionsRouter);
+apiRouter.use('/patients', patientHistoryRouter);
 
 function createApp(): Application {
   const app = express();
@@ -4407,6 +5467,10 @@ function createApp(): Application {
   app.use('/api/doctors', doctorsRouter);
   app.use('/api/specialists', doctorsRouter);
   app.use('/api/departments', departmentsRouter);
+  app.use('/api/consultations', consultationsRouter);
+  app.use('/api/consultation-notes', consultationsRouter);
+  app.use('/api/prescriptions', prescriptionsRouter);
+  app.use('/api/patients', patientHistoryRouter);
   app.use('/api/admin', adminRouter);
   app.use('/api/v1', apiRouter);
 
