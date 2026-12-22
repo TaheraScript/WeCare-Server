@@ -817,7 +817,14 @@ async function connectDatabase(): Promise<void> {
     return;
   }
 
-  await mongoose.connect(env.MONGODB_URI);
+  await mongoose.connect(env.MONGODB_URI, {
+    serverSelectionTimeoutMS: 10000,
+    connectTimeoutMS: 10000,
+    socketTimeoutMS: 45000,
+    maxPoolSize: env.NODE_ENV === 'production' ? 10 : 20,
+    minPoolSize: 0,
+    maxIdleTimeMS: 30000,
+  });
   console.log('MongoDB connected');
 }
 
@@ -9495,6 +9502,7 @@ function createApp(): Application {
   const app = express();
 
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
 
   app.use((_req, _res, next) => {
     ensureInitialized()
@@ -9592,7 +9600,10 @@ let initializationPromise: Promise<void> | undefined;
 
 function ensureInitialized(): Promise<void> {
   if (!initializationPromise) {
-    initializationPromise = initialize();
+    initializationPromise = initialize().catch((error) => {
+      initializationPromise = undefined;
+      throw error;
+    });
   }
   return initializationPromise;
 }
