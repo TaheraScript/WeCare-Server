@@ -185,6 +185,38 @@ departmentSchema.index({ isActive: 1 });
 type Department = InferSchemaType<typeof departmentSchema>;
 const DepartmentModel = model<Department>('Department', departmentSchema);
 
+const specialtySchema = new Schema(
+  {
+    name: {
+      type: String,
+      required: true,
+      unique: true,
+      trim: true,
+      minlength: 2,
+      maxlength: 100,
+    },
+    department: {
+      type: Schema.Types.ObjectId,
+      ref: 'Department',
+    },
+    description: {
+      type: String,
+      trim: true,
+      maxlength: 1000,
+    },
+    isActive: {
+      type: Boolean,
+      default: true,
+    },
+  },
+  { timestamps: true, collection: 'specialties' },
+);
+
+specialtySchema.index({ department: 1, isActive: 1 });
+
+type Specialty = InferSchemaType<typeof specialtySchema>;
+const SpecialtyModel = model<Specialty>('Specialty', specialtySchema);
+
 const doctorSchema = new Schema(
   {
     user: {
@@ -213,6 +245,26 @@ const doctorSchema = new Schema(
       type: String,
       trim: true,
       maxlength: 200,
+    },
+    licenseNumber: {
+      type: String,
+      trim: true,
+      maxlength: 100,
+    },
+    licenseDocumentUrl: {
+      type: String,
+      trim: true,
+      maxlength: 2048,
+    },
+    certificateUrl: {
+      type: String,
+      trim: true,
+      maxlength: 2048,
+    },
+    verificationNote: {
+      type: String,
+      trim: true,
+      maxlength: 1000,
     },
     experienceYears: {
       type: Number,
@@ -260,6 +312,7 @@ doctorSchema.index({ department: 1, specialization: 1, consultationFee: 1 });
 doctorSchema.index({ specialization: 1, location: 1, consultationFee: 1 });
 doctorSchema.index({ medicalConditions: 1 });
 doctorSchema.index({ consultationFee: 1 });
+doctorSchema.index({ verificationStatus: 1, createdAt: -1 });
 
 type Doctor = InferSchemaType<typeof doctorSchema>;
 const DoctorModel = model<Doctor>('Doctor', doctorSchema);
@@ -3039,6 +3092,10 @@ const doctorProfileFields = {
   consultationFee: z.number().min(0).optional(),
   location: z.string().trim().max(200).nullable().optional(),
   bio: z.string().trim().max(1000).nullable().optional(),
+  licenseNumber: z.string().trim().max(100).nullable().optional(),
+  licenseUrl: z.string().trim().max(2048).nullable().optional(),
+  licenseDocumentUrl: z.string().trim().max(2048).nullable().optional(),
+  certificateUrl: z.string().trim().max(2048).nullable().optional(),
   medicalConditions: conditionListSchema.optional(),
   conditions: conditionListSchema.optional(),
   isAvailable: z.boolean().optional(),
@@ -3071,6 +3128,8 @@ const doctorVerificationSchema = z
       .optional(),
     isVerified: z.boolean().optional(),
     isFeatured: z.boolean().optional(),
+    verificationNote: z.string().trim().max(1000).nullable().optional(),
+    rejectionReason: z.string().trim().max(1000).nullable().optional(),
   })
   .strict()
   .refine((data) => Object.keys(data).length > 0, {
@@ -3085,6 +3144,8 @@ const adminDoctorUpdateSchema = z
       .optional(),
     isVerified: z.boolean().optional(),
     isFeatured: z.boolean().optional(),
+    verificationNote: z.string().trim().max(1000).nullable().optional(),
+    rejectionReason: z.string().trim().max(1000).nullable().optional(),
   })
   .strict()
   .refine((data) => Object.keys(data).length > 0, {
@@ -3232,6 +3293,8 @@ function serializeDoctor(doctor: Record<string, unknown>) {
       ? {
           id: String(populatedUser._id),
           name: populatedUser.name ?? null,
+          email: populatedUser.email ?? null,
+          phone: populatedUser.phone ?? null,
           image: populatedUser.image ?? null,
         }
       : null,
@@ -3249,6 +3312,11 @@ function serializeDoctor(doctor: Record<string, unknown>) {
     specialization: doctor.specialization ?? null,
     specialty: doctor.specialization ?? null,
     qualification: doctor.qualification ?? null,
+    licenseNumber: doctor.licenseNumber ?? null,
+    licenseDocumentUrl: doctor.licenseDocumentUrl ?? null,
+    licenseUrl: doctor.licenseDocumentUrl ?? null,
+    certificateUrl: doctor.certificateUrl ?? null,
+    verificationNote: doctor.verificationNote ?? null,
     experienceYears: doctor.experienceYears ?? 0,
     experience: doctor.experienceYears ?? 0,
     consultationFee: doctor.consultationFee ?? 0,
@@ -3321,6 +3389,24 @@ async function buildDoctorProfileUpdates(
   if (body.bio !== undefined) {
     updates.bio = body.bio;
   }
+  if (body.licenseNumber !== undefined) {
+    updates.licenseNumber = body.licenseNumber;
+  }
+  const licenseDocumentUrl =
+    body.licenseDocumentUrl !== undefined
+      ? body.licenseDocumentUrl
+      : body.licenseUrl;
+  if (licenseDocumentUrl !== undefined) {
+    updates.licenseDocumentUrl = licenseDocumentUrl;
+  }
+  if (body.certificateUrl !== undefined) {
+    updates.certificateUrl = body.certificateUrl;
+  }
+  if (body.verificationNote !== undefined) {
+    updates.verificationNote = body.verificationNote;
+  } else if (body.rejectionReason !== undefined) {
+    updates.verificationNote = body.rejectionReason;
+  }
   const medicalConditions =
     body.medicalConditions !== undefined
       ? body.medicalConditions
@@ -3390,6 +3476,15 @@ async function createDoctorProfileForUser(
   }
   if (updates.bio !== undefined) {
     payload.bio = updates.bio;
+  }
+  if (updates.licenseNumber !== undefined) {
+    payload.licenseNumber = updates.licenseNumber;
+  }
+  if (updates.licenseDocumentUrl !== undefined) {
+    payload.licenseDocumentUrl = updates.licenseDocumentUrl;
+  }
+  if (updates.certificateUrl !== undefined) {
+    payload.certificateUrl = updates.certificateUrl;
   }
   if (updates.medicalConditions !== undefined) {
     payload.medicalConditions = updates.medicalConditions;
@@ -3984,6 +4079,18 @@ async function verifyDoctor(
 
     if (body.isFeatured !== undefined) {
       updates.isFeatured = body.isFeatured;
+    }
+    if (body.verificationNote !== undefined) {
+      updates.verificationNote = body.verificationNote;
+    } else if (body.rejectionReason !== undefined) {
+      updates.verificationNote = body.rejectionReason;
+    }
+    if (
+      nextStatus !== 'verified' &&
+      updates.isFeatured === undefined &&
+      existing.isFeatured === true
+    ) {
+      updates.isFeatured = false;
     }
 
     if (updates.isFeatured === true && nextStatus !== 'verified') {
@@ -5584,6 +5691,1359 @@ analyticsRouter.get(
   getOperatorAnalytics,
 );
 
+const specialtyCreateSchema = z
+  .object({
+    name: z.string().trim().min(2).max(100),
+    department: objectIdSchema.nullable().optional(),
+    description: z.string().trim().max(1000).nullable().optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict();
+
+const specialtyUpdateSchema = z
+  .object({
+    name: z.string().trim().min(2).max(100).optional(),
+    department: objectIdSchema.nullable().optional(),
+    description: z.string().trim().max(1000).nullable().optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one specialty field is required',
+  });
+
+const adminUserRoleSchema = z
+  .object({
+    role: z.enum(['patient', 'operator', 'admin']),
+  })
+  .strict();
+
+const adminUserStatusSchema = z
+  .object({
+    isActive: z.boolean().optional(),
+    status: z.enum(['active', 'suspended']).optional(),
+  })
+  .strict()
+  .refine(
+    (data) => data.isActive !== undefined || data.status !== undefined,
+    { message: 'isActive or status is required' },
+  );
+
+const adminUserUpdateSchema = z
+  .object({
+    role: z.enum(['patient', 'operator', 'admin']).optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one user field is required',
+  });
+
+const doctorApplicationActionSchema = z
+  .object({
+    verificationNote: z.string().trim().max(1000).nullable().optional(),
+    rejectionReason: z.string().trim().max(1000).nullable().optional(),
+    reason: z.string().trim().max(1000).nullable().optional(),
+  })
+  .strict();
+
+function isUserRoleValue(value: unknown): value is UserRole {
+  return value === 'patient' || value === 'operator' || value === 'admin';
+}
+
+function serializeSpecialty(specialty: Record<string, unknown>) {
+  const populatedDepartment = isPopulatedRecord(specialty.department)
+    ? specialty.department
+    : null;
+  return {
+    id: String(specialty._id),
+    name: specialty.name ?? null,
+    description: specialty.description ?? null,
+    department: populatedDepartment
+      ? {
+          id: String(populatedDepartment._id),
+          name: populatedDepartment.name ?? null,
+        }
+      : null,
+    departmentId: populatedDepartment
+      ? String(populatedDepartment._id)
+      : specialty.department
+        ? String(specialty.department)
+        : null,
+    isActive: specialty.isActive ?? true,
+    createdAt: specialty.createdAt ?? null,
+    updatedAt: specialty.updatedAt ?? null,
+  };
+}
+
+async function resolveSpecialtyDepartment(
+  value: unknown,
+): Promise<mongoose.Types.ObjectId | null | undefined> {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== 'string' || !mongoose.isValidObjectId(value)) {
+    throw httpError(400, 'Invalid department id');
+  }
+
+  const exists = await DepartmentModel.exists({ _id: value });
+  if (!exists) {
+    throw httpError(400, 'Department not found');
+  }
+  return new mongoose.Types.ObjectId(value);
+}
+
+async function findPopulatedSpecialtyById(id: string) {
+  return SpecialtyModel.findById(id).populate('department', 'name').lean();
+}
+
+async function listPublicSpecialties(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const filter: mongoose.QueryFilter<Specialty> = { isActive: true };
+    const department = getQueryString(
+      req.query.department ?? req.query.departmentId,
+    );
+    if (department !== undefined) {
+      if (!mongoose.isValidObjectId(department)) {
+        next(httpError(400, 'Invalid department id'));
+        return;
+      }
+      filter.department = new mongoose.Types.ObjectId(department);
+    }
+
+    const specialties = await SpecialtyModel.find(filter)
+      .populate('department', 'name')
+      .sort({ name: 1 })
+      .limit(200)
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: specialties.length,
+      specialties: specialties.map((specialty) =>
+        serializeSpecialty(
+          specialty as unknown as Record<string, unknown>,
+        ),
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function listAllSpecialtiesAdmin(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const specialties = await SpecialtyModel.find({})
+      .populate('department', 'name')
+      .sort({ name: 1 })
+      .limit(500)
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: specialties.length,
+      specialties: specialties.map((specialty) =>
+        serializeSpecialty(
+          specialty as unknown as Record<string, unknown>,
+        ),
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getSpecialty(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid specialty id'));
+      return;
+    }
+
+    const specialty = await SpecialtyModel.findOne({
+      _id: id,
+      isActive: true,
+    })
+      .populate('department', 'name')
+      .lean();
+    if (!specialty) {
+      next(httpError(404, 'Specialty not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      specialty: serializeSpecialty(
+        specialty as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function createSpecialty(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const name = String(body.name);
+
+    const existing = await SpecialtyModel.exists({ name });
+    if (existing) {
+      next(httpError(409, 'Specialty name already exists'));
+      return;
+    }
+
+    const department = await resolveSpecialtyDepartment(body.department);
+    const payload: Record<string, unknown> = { name };
+    if (department !== undefined) {
+      payload.department = department;
+    }
+    if (body.description !== undefined) {
+      payload.description = body.description;
+    }
+    if (body.isActive !== undefined) {
+      payload.isActive = body.isActive;
+    }
+
+    const created = await SpecialtyModel.create(
+      payload as unknown as Partial<Specialty>,
+    );
+    const specialty = await findPopulatedSpecialtyById(String(created._id));
+
+    res.status(201).json({
+      success: true,
+      message: 'Specialty created successfully',
+      specialty: serializeSpecialty(
+        specialty as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      next(httpError(409, 'Specialty name already exists'));
+      return;
+    }
+    next(error);
+  }
+}
+
+async function updateSpecialty(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid specialty id'));
+      return;
+    }
+
+    const existing = await SpecialtyModel.findById(id).lean();
+    if (!existing) {
+      next(httpError(404, 'Specialty not found'));
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const updates: Record<string, unknown> = {};
+
+    if (body.name !== undefined) {
+      if (body.name !== existing.name) {
+        const duplicate = await SpecialtyModel.exists({
+          name: body.name,
+          _id: { $ne: id },
+        });
+        if (duplicate) {
+          next(httpError(409, 'Specialty name already exists'));
+          return;
+        }
+      }
+      updates.name = body.name;
+    }
+    if (body.department !== undefined) {
+      updates.department = await resolveSpecialtyDepartment(body.department);
+    }
+    if (body.description !== undefined) {
+      updates.description = body.description;
+    }
+    if (body.isActive !== undefined) {
+      updates.isActive = body.isActive;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      next(httpError(400, 'No valid specialty fields to update'));
+      return;
+    }
+
+    const specialty = await SpecialtyModel.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    )
+      .populate('department', 'name')
+      .lean();
+
+    if (!specialty) {
+      next(httpError(404, 'Specialty not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Specialty updated successfully',
+      specialty: serializeSpecialty(
+        specialty as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      next(httpError(409, 'Specialty name already exists'));
+      return;
+    }
+    next(error);
+  }
+}
+
+async function deleteSpecialty(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid specialty id'));
+      return;
+    }
+
+    const specialty = await SpecialtyModel.findByIdAndDelete(id)
+      .populate('department', 'name')
+      .lean();
+    if (!specialty) {
+      next(httpError(404, 'Specialty not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Specialty deleted successfully',
+      specialty: serializeSpecialty(
+        specialty as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function listDoctorApplications(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const filter: mongoose.QueryFilter<Doctor> = {};
+    const status = getQueryString(
+      req.query.status ?? req.query.verificationStatus,
+    )?.toLowerCase();
+    if (status !== undefined && status !== 'all') {
+      if (status === 'pending' || status === 'verified' || status === 'rejected') {
+        filter.verificationStatus = status;
+      } else {
+        next(httpError(400, 'Invalid application status filter'));
+        return;
+      }
+    }
+
+    const department = getQueryString(
+      req.query.department ?? req.query.departmentId,
+    );
+    if (department !== undefined) {
+      if (!mongoose.isValidObjectId(department)) {
+        next(httpError(400, 'Invalid department id'));
+        return;
+      }
+      filter.department = new mongoose.Types.ObjectId(department);
+    }
+
+    const limit = parseLimitQuery(req.query.limit, 100);
+    const applications = await DoctorModel.find(filter)
+      .populate('user', 'name email phone image')
+      .populate('department', 'name description')
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .lean();
+
+    const serialized = applications.map((application) =>
+      serializeDoctor(application as unknown as Record<string, unknown>),
+    );
+
+    res.status(200).json({
+      success: true,
+      count: serialized.length,
+      applications: serialized,
+      doctors: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getDoctorApplication(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctorId = getDoctorIdParam(req);
+    if (!doctorId) {
+      next(httpError(400, 'Invalid doctor id'));
+      return;
+    }
+
+    const doctor = await DoctorModel.findById(doctorId)
+      .populate('user', 'name email phone image')
+      .populate('department', 'name description')
+      .lean();
+    if (!doctor) {
+      next(httpError(404, 'Doctor application not found'));
+      return;
+    }
+
+    const serialized = serializeDoctor(
+      doctor as unknown as Record<string, unknown>,
+    );
+    res.status(200).json({
+      success: true,
+      application: serialized,
+      doctor: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function approveDoctorApplication(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctorId = getDoctorIdParam(req);
+    if (!doctorId) {
+      next(httpError(400, 'Invalid doctor id'));
+      return;
+    }
+
+    const existing = await DoctorModel.findById(doctorId).lean();
+    if (!existing) {
+      next(httpError(404, 'Doctor application not found'));
+      return;
+    }
+
+    const parsed = doctorApplicationActionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      next(httpError(400, formatZodError(parsed.error)));
+      return;
+    }
+
+    const note =
+      parsed.data.verificationNote ??
+      parsed.data.rejectionReason ??
+      parsed.data.reason;
+    const updates: Record<string, unknown> = {
+      verificationStatus: 'verified',
+    };
+    if (note !== undefined) {
+      updates.verificationNote = note;
+    }
+
+    const doctor = await DoctorModel.findByIdAndUpdate(
+      doctorId,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    )
+      .populate('user', 'name email phone image')
+      .populate('department', 'name description')
+      .lean();
+
+    const serialized = serializeDoctor(
+      doctor as unknown as Record<string, unknown>,
+    );
+    res.status(200).json({
+      success: true,
+      message: 'Doctor application approved successfully',
+      doctor: serialized,
+      application: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function rejectDoctorApplication(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctorId = getDoctorIdParam(req);
+    if (!doctorId) {
+      next(httpError(400, 'Invalid doctor id'));
+      return;
+    }
+
+    const existing = await DoctorModel.findById(doctorId).lean();
+    if (!existing) {
+      next(httpError(404, 'Doctor application not found'));
+      return;
+    }
+
+    const parsed = doctorApplicationActionSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      next(httpError(400, formatZodError(parsed.error)));
+      return;
+    }
+
+    const note =
+      parsed.data.verificationNote ??
+      parsed.data.rejectionReason ??
+      parsed.data.reason;
+    const updates: Record<string, unknown> = {
+      verificationStatus: 'rejected',
+      isFeatured: false,
+    };
+    if (note !== undefined) {
+      updates.verificationNote = note;
+    }
+
+    const doctor = await DoctorModel.findByIdAndUpdate(
+      doctorId,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    )
+      .populate('user', 'name email phone image')
+      .populate('department', 'name description')
+      .lean();
+
+    const serialized = serializeDoctor(
+      doctor as unknown as Record<string, unknown>,
+    );
+    res.status(200).json({
+      success: true,
+      message: 'Doctor application rejected',
+      doctor: serialized,
+      application: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function toggleDoctorVerification(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctorId = getDoctorIdParam(req);
+    if (!doctorId) {
+      next(httpError(400, 'Invalid doctor id'));
+      return;
+    }
+
+    const existing = await DoctorModel.findById(doctorId).lean();
+    if (!existing) {
+      next(httpError(404, 'Doctor profile not found'));
+      return;
+    }
+
+    const nextStatus =
+      existing.verificationStatus === 'verified' ? 'pending' : 'verified';
+    const updates: Record<string, unknown> = {
+      verificationStatus: nextStatus,
+    };
+    if (nextStatus !== 'verified') {
+      updates.isFeatured = false;
+    }
+
+    const doctor = await DoctorModel.findByIdAndUpdate(
+      doctorId,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    )
+      .populate('user', 'name email phone image')
+      .populate('department', 'name description')
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      message: `Doctor verification status set to ${nextStatus}`,
+      doctor: serializeDoctor(doctor as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function listAdminUsers(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const filter: mongoose.QueryFilter<User> = {};
+
+    const role = getQueryString(req.query.role);
+    if (role !== undefined) {
+      if (!isUserRoleValue(role)) {
+        next(httpError(400, 'Invalid role filter'));
+        return;
+      }
+      filter.role = role;
+    }
+
+    const active = parseBooleanQuery(
+      req.query.isActive ?? req.query.active,
+      'isActive',
+    );
+    if (active !== undefined) {
+      filter.isActive = active;
+    }
+
+    const status = getQueryString(req.query.status)?.toLowerCase();
+    if (status !== undefined && status !== 'all') {
+      if (status === 'active') {
+        filter.isActive = true;
+      } else if (status === 'suspended' || status === 'inactive') {
+        filter.isActive = false;
+      } else {
+        next(httpError(400, 'Invalid user status filter'));
+        return;
+      }
+    }
+
+    const search = getQueryString(req.query.search ?? req.query.q);
+    if (search) {
+      const pattern = { $regex: escapeRegExp(search), $options: 'i' };
+      filter.$or = [{ name: pattern }, { email: pattern }, { phone: pattern }];
+    }
+
+    const users = await UserModel.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: users.length,
+      users: users.map((user) =>
+        serializeProfile(user as unknown as Record<string, unknown>),
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getAdminUser(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const userId = req.params.userId;
+    if (typeof userId !== 'string' || !mongoose.isValidObjectId(userId)) {
+      next(httpError(400, 'Invalid user id'));
+      return;
+    }
+
+    const user = await UserModel.findById(userId).select('-__v').lean();
+    if (!user) {
+      next(httpError(404, 'User not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      user: serializeProfile(user as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function setAdminUserActive(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  isActive: boolean,
+  message: string,
+): Promise<void> {
+  try {
+    const userId = req.params.userId;
+    if (typeof userId !== 'string' || !mongoose.isValidObjectId(userId)) {
+      next(httpError(400, 'Invalid user id'));
+      return;
+    }
+
+    if (!isActive && req.user?.id === userId) {
+      next(httpError(400, 'You cannot suspend your own account'));
+      return;
+    }
+
+    const user = await UserModel.findByIdAndUpdate(
+      userId,
+      { $set: { isActive } },
+      { returnDocument: 'after', runValidators: true },
+    )
+      .select('-__v')
+      .lean();
+
+    if (!user) {
+      next(httpError(404, 'User not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message,
+      user: serializeProfile(user as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function updateAdminUserRole(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const userId = req.params.userId;
+    if (typeof userId !== 'string' || !mongoose.isValidObjectId(userId)) {
+      next(httpError(400, 'Invalid user id'));
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const user = await UserModel.findByIdAndUpdate(
+      userId,
+      { $set: { role: body.role } },
+      { returnDocument: 'after', runValidators: true },
+    )
+      .select('-__v')
+      .lean();
+
+    if (!user) {
+      next(httpError(404, 'User not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'User role updated successfully',
+      user: serializeProfile(user as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function updateAdminUser(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const userId = req.params.userId;
+    if (typeof userId !== 'string' || !mongoose.isValidObjectId(userId)) {
+      next(httpError(400, 'Invalid user id'));
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (body.isActive === false && req.user?.id === userId) {
+      next(httpError(400, 'You cannot suspend your own account'));
+      return;
+    }
+
+    const updates: Record<string, unknown> = {};
+    if (body.role !== undefined) updates.role = body.role;
+    if (body.isActive !== undefined) updates.isActive = body.isActive;
+
+    if (Object.keys(updates).length === 0) {
+      next(httpError(400, 'No valid user fields to update'));
+      return;
+    }
+
+    const user = await UserModel.findByIdAndUpdate(
+      userId,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    )
+      .select('-__v')
+      .lean();
+
+    if (!user) {
+      next(httpError(404, 'User not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'User updated successfully',
+      user: serializeProfile(user as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function updateAdminUserStatus(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const isActive =
+      typeof body.isActive === 'boolean'
+        ? body.isActive
+        : body.status === 'active';
+    await setAdminUserActive(
+      req,
+      res,
+      next,
+      isActive,
+      isActive
+        ? 'User reactivated successfully'
+        : 'User suspended successfully',
+    );
+  } catch (error) {
+    next(error);
+  }
+}
+
+const PAYMENT_STATUS_OPTIONS = [
+  'pending',
+  'paid',
+  'failed',
+  'refunded',
+  'cancelled',
+];
+const PAYMENT_METHOD_OPTIONS = [
+  'card',
+  'cash',
+  'bank_transfer',
+  'mobile_wallet',
+  'other',
+];
+
+function parseAuditDateQuery(value: unknown, name: string): Date | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw httpError(400, `Invalid ${name}`);
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    throw httpError(400, `Invalid ${name}`);
+  }
+  return parsed;
+}
+
+async function getTransactionAudit(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const match: Record<string, unknown> = {};
+
+    const status = getQueryString(req.query.status)?.toLowerCase();
+    if (status !== undefined) {
+      if (!PAYMENT_STATUS_OPTIONS.includes(status)) {
+        next(httpError(400, 'Invalid payment status filter'));
+        return;
+      }
+      match.status = status;
+    }
+
+    const method = getQueryString(req.query.method)?.toLowerCase();
+    if (method !== undefined) {
+      if (!PAYMENT_METHOD_OPTIONS.includes(method)) {
+        next(httpError(400, 'Invalid payment method filter'));
+        return;
+      }
+      match.method = method;
+    }
+
+    const patientId = getQueryString(
+      req.query.patient ?? req.query.patientId,
+    );
+    if (patientId !== undefined) {
+      if (!mongoose.isValidObjectId(patientId)) {
+        next(httpError(400, 'Invalid patient id'));
+        return;
+      }
+      match.patient = new mongoose.Types.ObjectId(patientId);
+    }
+
+    const appointmentId = getQueryString(
+      req.query.appointment ?? req.query.appointmentId,
+    );
+    if (appointmentId !== undefined) {
+      if (!mongoose.isValidObjectId(appointmentId)) {
+        next(httpError(400, 'Invalid appointment id'));
+        return;
+      }
+      match.appointment = new mongoose.Types.ObjectId(appointmentId);
+    }
+
+    const transactionId = getQueryString(req.query.transactionId);
+    if (transactionId !== undefined) {
+      match.transactionId = transactionId;
+    }
+
+    const from = parseAuditDateQuery(
+      req.query.from ?? req.query.startDate,
+      'from date',
+    );
+    const to = parseAuditDateQuery(
+      req.query.to ?? req.query.endDate,
+      'to date',
+    );
+    if (from && to && from.getTime() > to.getTime()) {
+      next(httpError(400, 'from date cannot be after to date'));
+      return;
+    }
+    if (from || to) {
+      match.createdAt = {
+        ...(from ? { $gte: from } : {}),
+        ...(to ? { $lte: to } : {}),
+      };
+    }
+
+    const limit = parseLimitQuery(req.query.limit, 100, 500);
+
+    const transactions = await PaymentModel.aggregate([
+      { $match: match },
+      { $sort: { createdAt: -1 } },
+      { $limit: limit },
+      {
+        $lookup: {
+          from: 'appointments',
+          localField: 'appointment',
+          foreignField: '_id',
+          as: 'appointmentData',
+        },
+      },
+      {
+        $unwind: {
+          path: '$appointmentData',
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
+        $lookup: {
+          from: 'users',
+          localField: 'patient',
+          foreignField: '_id',
+          as: 'patientData',
+        },
+      },
+      {
+        $unwind: {
+          path: '$patientData',
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
+        $lookup: {
+          from: 'doctors',
+          localField: 'appointmentData.doctor',
+          foreignField: '_id',
+          as: 'doctorData',
+        },
+      },
+      {
+        $unwind: {
+          path: '$doctorData',
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
+        $project: {
+          _id: 0,
+          id: { $toString: '$_id' },
+          appointmentId: {
+            $cond: [
+              { $ifNull: ['$appointmentData._id', false] },
+              { $toString: '$appointmentData._id' },
+              {
+                $cond: [
+                  { $ifNull: ['$appointment', false] },
+                  { $toString: '$appointment' },
+                  null,
+                ],
+              },
+            ],
+          },
+          patientId: { $toString: '$patient' },
+          doctorId: {
+            $cond: [
+              { $ifNull: ['$doctorData._id', false] },
+              { $toString: '$doctorData._id' },
+              null,
+            ],
+          },
+          amount: 1,
+          currency: 1,
+          method: 1,
+          status: 1,
+          transactionId: { $ifNull: ['$transactionId', null] },
+          paidAt: { $ifNull: ['$paidAt', null] },
+          createdAt: 1,
+          updatedAt: 1,
+          appointmentStatus: {
+            $ifNull: ['$appointmentData.status', null],
+          },
+          patient: {
+            $cond: [
+              { $ifNull: ['$patientData._id', false] },
+              {
+                id: { $toString: '$patientData._id' },
+                name: { $ifNull: ['$patientData.name', null] },
+                email: { $ifNull: ['$patientData.email', null] },
+              },
+              null,
+            ],
+          },
+          doctor: {
+            $cond: [
+              { $ifNull: ['$doctorData._id', false] },
+              {
+                id: { $toString: '$doctorData._id' },
+                specialization: {
+                  $ifNull: ['$doctorData.specialization', null],
+                },
+                location: { $ifNull: ['$doctorData.location', null] },
+              },
+              null,
+            ],
+          },
+        },
+      },
+    ]);
+
+    res.status(200).json({
+      success: true,
+      count: transactions.length,
+      transactions,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getGlobalAnalytics(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const [
+      revenueStats,
+      userStats,
+      appointmentStats,
+      doctorSpecialtyStats,
+      appointmentSpecialtyStats,
+    ] = await Promise.all([
+      PaymentModel.aggregate([
+        { $match: { status: 'paid' } },
+        {
+          $group: {
+            _id: null,
+            totalRevenue: { $sum: '$amount' },
+            paidTransactions: { $sum: 1 },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            totalRevenue: { $round: ['$totalRevenue', 2] },
+            paidTransactions: 1,
+          },
+        },
+      ]),
+      UserModel.aggregate([
+        {
+          $group: {
+            _id: null,
+            totalUsers: { $sum: 1 },
+            activeUsers: {
+              $sum: {
+                $cond: [{ $ne: ['$isActive', false] }, 1, 0],
+              },
+            },
+            suspendedUsers: {
+              $sum: {
+                $cond: [{ $eq: ['$isActive', false] }, 1, 0],
+              },
+            },
+            patientCount: {
+              $sum: {
+                $cond: [{ $eq: ['$role', 'patient'] }, 1, 0],
+              },
+            },
+            operatorCount: {
+              $sum: {
+                $cond: [{ $eq: ['$role', 'operator'] }, 1, 0],
+              },
+            },
+            adminCount: {
+              $sum: {
+                $cond: [{ $eq: ['$role', 'admin'] }, 1, 0],
+              },
+            },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            totalUsers: 1,
+            activeUsers: 1,
+            suspendedUsers: 1,
+            byRole: {
+              patient: '$patientCount',
+              operator: '$operatorCount',
+              admin: '$adminCount',
+            },
+          },
+        },
+      ]),
+      AppointmentModel.aggregate([
+        {
+          $group: {
+            _id: null,
+            totalAppointments: { $sum: 1 },
+            activeAppointments: {
+              $sum: {
+                $cond: [
+                  {
+                    $in: [
+                      '$status',
+                      ['pending', 'confirmed', 'in_progress'],
+                    ],
+                  },
+                  1,
+                  0,
+                ],
+              },
+            },
+            completedAppointments: {
+              $sum: {
+                $cond: [{ $eq: ['$status', 'completed'] }, 1, 0],
+              },
+            },
+            cancelledAppointments: {
+              $sum: {
+                $cond: [{ $eq: ['$status', 'cancelled'] }, 1, 0],
+              },
+            },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            totalAppointments: 1,
+            activeAppointments: 1,
+            completedAppointments: 1,
+            cancelledAppointments: 1,
+          },
+        },
+      ]),
+      DoctorModel.aggregate([
+        {
+          $match: {
+            specialization: { $exists: true, $nin: [null, ''] },
+          },
+        },
+        {
+          $group: {
+            _id: { $trim: { input: '$specialization' } },
+            doctorCount: { $sum: 1 },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            specialty: '$_id',
+            doctorCount: 1,
+          },
+        },
+      ]),
+      AppointmentModel.aggregate([
+        {
+          $lookup: {
+            from: 'doctors',
+            localField: 'doctor',
+            foreignField: '_id',
+            as: 'doctorInfo',
+          },
+        },
+        { $unwind: '$doctorInfo' },
+        {
+          $match: {
+            'doctorInfo.specialization': {
+              $exists: true,
+              $nin: [null, ''],
+            },
+          },
+        },
+        {
+          $group: {
+            _id: { $trim: { input: '$doctorInfo.specialization' } },
+            appointmentCount: { $sum: 1 },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            specialty: '$_id',
+            appointmentCount: 1,
+          },
+        },
+        { $sort: { appointmentCount: -1 } },
+      ]),
+    ]);
+
+    const revenue = revenueStats[0] ?? {
+      totalRevenue: 0,
+      paidTransactions: 0,
+    };
+    const users = userStats[0] ?? {
+      totalUsers: 0,
+      activeUsers: 0,
+      suspendedUsers: 0,
+      byRole: { patient: 0, operator: 0, admin: 0 },
+    };
+    const appointments = appointmentStats[0] ?? {
+      totalAppointments: 0,
+      activeAppointments: 0,
+      completedAppointments: 0,
+      cancelledAppointments: 0,
+    };
+
+    const specialtyMap = new Map<
+      string,
+      { specialty: string; doctorCount: number; appointmentCount: number }
+    >();
+
+    for (const item of doctorSpecialtyStats) {
+      const specialty = String(item.specialty ?? '').trim();
+      if (!specialty) continue;
+      specialtyMap.set(specialty, {
+        specialty,
+        doctorCount: Number(item.doctorCount ?? 0),
+        appointmentCount: 0,
+      });
+    }
+
+    for (const item of appointmentSpecialtyStats) {
+      const specialty = String(item.specialty ?? '').trim();
+      if (!specialty) continue;
+      const existing = specialtyMap.get(specialty) ?? {
+        specialty,
+        doctorCount: 0,
+        appointmentCount: 0,
+      };
+      existing.appointmentCount = Number(item.appointmentCount ?? 0);
+      specialtyMap.set(specialty, existing);
+    }
+
+    const topSpecialties = [...specialtyMap.values()]
+      .sort(
+        (a, b) =>
+          b.appointmentCount - a.appointmentCount ||
+          b.doctorCount - a.doctorCount ||
+          a.specialty.localeCompare(b.specialty),
+      )
+      .slice(0, 10);
+
+    const analytics = {
+      totalRevenue: revenue.totalRevenue,
+      paidTransactions: revenue.paidTransactions,
+      users,
+      totalUsers: users.totalUsers,
+      activeUsers: users.activeUsers,
+      suspendedUsers: users.suspendedUsers,
+      activeAppointments: appointments.activeAppointments,
+      totalAppointments: appointments.totalAppointments,
+      completedAppointments: appointments.completedAppointments,
+      cancelledAppointments: appointments.cancelledAppointments,
+      topSpecialties,
+    };
+
+    res.status(200).json({
+      success: true,
+      analytics,
+      ...analytics,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const specialtiesRouter = express.Router();
+
+specialtiesRouter.get('/', listPublicSpecialties);
+specialtiesRouter.post(
+  '/',
+  requireAuth,
+  requireRole('admin'),
+  validate({ body: specialtyCreateSchema }),
+  createSpecialty,
+);
+specialtiesRouter.get('/:id', getSpecialty);
+specialtiesRouter.patch(
+  '/:id',
+  requireAuth,
+  requireRole('admin'),
+  validate({ body: specialtyUpdateSchema }),
+  updateSpecialty,
+);
+specialtiesRouter.delete(
+  '/:id',
+  requireAuth,
+  requireRole('admin'),
+  deleteSpecialty,
+);
+
 const adminRouter = express.Router();
 
 adminRouter.use(requireAuth, requireRole('admin'));
@@ -5599,7 +7059,30 @@ adminRouter.patch(
   updateDepartment,
 );
 adminRouter.delete('/departments/:id', deleteDepartment);
+adminRouter.get('/specialties', listAllSpecialtiesAdmin);
+adminRouter.post(
+  '/specialties',
+  validate({ body: specialtyCreateSchema }),
+  createSpecialty,
+);
+adminRouter.patch(
+  '/specialties/:id',
+  validate({ body: specialtyUpdateSchema }),
+  updateSpecialty,
+);
+adminRouter.delete('/specialties/:id', deleteSpecialty);
+
+adminRouter.get('/doctor-applications', listDoctorApplications);
+adminRouter.get('/doctors/applications', listDoctorApplications);
+adminRouter.get('/doctors/:doctorId/application', getDoctorApplication);
+adminRouter.patch('/doctors/:doctorId/approve', approveDoctorApplication);
+adminRouter.patch('/doctors/:doctorId/reject', rejectDoctorApplication);
+adminRouter.patch(
+  '/doctors/:doctorId/toggle-verification',
+  toggleDoctorVerification,
+);
 adminRouter.get('/doctors', listDoctors);
+adminRouter.get('/doctors/:doctorId', getDoctorApplication);
 adminRouter.patch(
   '/doctors/:doctorId',
   validateDoctorUpdate,
@@ -5615,6 +7098,42 @@ adminRouter.patch(
   validate({ body: doctorVerificationSchema }),
   verifyDoctor,
 );
+
+adminRouter.get('/users', listAdminUsers);
+adminRouter.get('/users/:userId', getAdminUser);
+adminRouter.patch(
+  '/users/:userId',
+  validate({ body: adminUserUpdateSchema }),
+  updateAdminUser,
+);
+adminRouter.patch(
+  '/users/:userId/role',
+  validate({ body: adminUserRoleSchema }),
+  updateAdminUserRole,
+);
+adminRouter.patch('/users/:userId/suspend', async (req, res, next) => {
+  await setAdminUserActive(
+    req,
+    res,
+    next,
+    false,
+    'User suspended successfully',
+  );
+});
+adminRouter.patch('/users/:userId/reactivate', async (req, res, next) => {
+  await setAdminUserActive(
+    req,
+    res,
+    next,
+    true,
+    'User reactivated successfully',
+  );
+});
+adminRouter.patch(
+  '/users/:userId/status',
+  validate({ body: adminUserStatusSchema }),
+  updateAdminUserStatus,
+);
 adminRouter.get('/users/:userId/profile', getProfile);
 adminRouter.patch(
   '/users/:userId/profile',
@@ -5626,6 +7145,12 @@ adminRouter.post(
   profileImageUpload.single('image'),
   uploadProfileImage,
 );
+
+adminRouter.get('/analytics', getGlobalAnalytics);
+adminRouter.get('/analytics/global', getGlobalAnalytics);
+adminRouter.get('/transactions', getTransactionAudit);
+adminRouter.get('/transactions/audit', getTransactionAudit);
+adminRouter.get('/payments', getTransactionAudit);
 adminRouter.use((req, res) => {
   res.status(200).json({
     success: true,
@@ -5651,6 +7176,7 @@ apiRouter.use('/profile', profileRouter);
 apiRouter.use('/doctors', doctorsRouter);
 apiRouter.use('/specialists', doctorsRouter);
 apiRouter.use('/departments', departmentsRouter);
+apiRouter.use('/specialties', specialtiesRouter);
 apiRouter.use('/consultations', consultationsRouter);
 apiRouter.use('/consultation-notes', consultationsRouter);
 apiRouter.use('/prescriptions', prescriptionsRouter);
@@ -5702,6 +7228,7 @@ function createApp(): Application {
   app.use('/api/doctors', doctorsRouter);
   app.use('/api/specialists', doctorsRouter);
   app.use('/api/departments', departmentsRouter);
+  app.use('/api/specialties', specialtiesRouter);
   app.use('/api/consultations', consultationsRouter);
   app.use('/api/consultation-notes', consultationsRouter);
   app.use('/api/prescriptions', prescriptionsRouter);
