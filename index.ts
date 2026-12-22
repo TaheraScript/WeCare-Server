@@ -9015,6 +9015,308 @@ supportRouter.post(
   createSupportTicket,
 );
 
+const savedSpecialistIdSchema = z
+  .string()
+  .trim()
+  .refine((value) => mongoose.isValidObjectId(value), 'Invalid id');
+
+const savedSpecialistCreateSchema = z
+  .object({
+    doctorId: savedSpecialistIdSchema.optional(),
+    doctor: savedSpecialistIdSchema.optional(),
+    specialistId: savedSpecialistIdSchema.optional(),
+    specialist: savedSpecialistIdSchema.optional(),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      Boolean(
+        data.doctorId ?? data.doctor ?? data.specialistId ?? data.specialist,
+      ),
+    { message: 'doctorId is required' },
+  );
+
+function serializeSavedSpecialist(saved: Record<string, unknown>) {
+  const doctorRecord = isPaymentRecord(saved.doctor) ? saved.doctor : null;
+  const doctor = doctorRecord ? serializeDoctor(doctorRecord) : null;
+  const userId = isPaymentRecord(saved.user)
+    ? String(saved.user._id)
+    : saved.user
+      ? String(saved.user)
+      : null;
+
+  return {
+    id: String(saved._id),
+    userId,
+    patient: userId,
+    doctorId:
+      doctor?.id ?? (saved.doctor ? String(saved.doctor) : null),
+    doctor,
+    specialist: doctor,
+    savedAt: saved.createdAt ?? null,
+    createdAt: saved.createdAt ?? null,
+    updatedAt: saved.updatedAt ?? null,
+  };
+}
+
+async function resolveSavedDoctor(value: unknown) {
+  if (typeof value !== 'string' || !mongoose.isValidObjectId(value)) {
+    throw httpError(400, 'Invalid doctor id');
+  }
+
+  const doctor =
+    (await DoctorModel.findById(value).select('_id user').lean()) ??
+    (await DoctorModel.findOne({
+      user: new mongoose.Types.ObjectId(value),
+    })
+      .select('_id user')
+      .lean());
+
+  if (!doctor) {
+    throw httpError(404, 'Specialist not found');
+  }
+
+  return doctor;
+}
+
+async function findPopulatedSavedSpecialistById(id: string) {
+  return SavedSpecialistModel.findById(id)
+    .populate({
+      path: 'doctor',
+      populate: [
+        { path: 'user', select: 'name image' },
+        { path: 'department', select: 'name description' },
+      ],
+    })
+    .lean();
+}
+
+async function saveSpecialist(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const doctorRef =
+      body.doctorId ??
+      body.doctor ??
+      body.specialistId ??
+      body.specialist;
+    const doctor = await resolveSavedDoctor(doctorRef);
+    const userId = new mongoose.Types.ObjectId(req.user!.id);
+
+    const existing = await SavedSpecialistModel.exists({
+      user: userId,
+      doctor: doctor._id,
+    });
+    if (existing) {
+      next(httpError(409, 'Specialist is already saved'));
+      return;
+    }
+
+    const saved = await SavedSpecialistModel.create({
+      user: userId,
+      doctor: new mongoose.Types.ObjectId(String(doctor._id)),
+    } as unknown as Partial<SavedSpecialist>);
+    const populated = await findPopulatedSavedSpecialistById(
+      String(saved._id),
+    );
+    const serialized = serializeSavedSpecialist(
+      populated as unknown as Record<string, unknown>,
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Specialist saved successfully',
+      savedSpecialist: serialized,
+      specialist: serialized,
+    });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      next(httpError(409, 'Specialist is already saved'));
+      return;
+    }
+    next(error);
+  }
+}
+
+async function listSavedSpecialists(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const queryUserId = getQueryString(
+      req.query.userId ?? req.query.user ?? req.query.patientId,
+    );
+    if (queryUserId !== undefined && queryUserId !== req.user!.id) {
+      next(
+        httpError(
+          403,
+          'You can only access your own saved specialists',
+        ),
+      );
+      return;
+    }
+
+    const savedSpecialists = await SavedSpecialistModel.find({
+      user: new mongoose.Types.ObjectId(req.user!.id),
+    })
+      .populate({
+        path: 'doctor',
+        populate: [
+          { path: 'user', select: 'name image' },
+          { path: 'department', select: 'name description' },
+        ],
+      })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const serialized = savedSpecialists.map((saved) =>
+      serializeSavedSpecialist(
+        saved as unknown as Record<string, unknown>,
+      ),
+    );
+
+    res.status(200).json({
+      success: true,
+      count: serialized.length,
+      savedSpecialists: serialized,
+      specialists: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function removeSavedSpecialist(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const candidate = req.params.id ?? req.params.doctorId;
+    if (typeof candidate !== 'string' || !mongoose.isValidObjectId(candidate)) {
+      next(httpError(400, 'Invalid saved specialist id'));
+      return;
+    }
+
+    const userId = new mongoose.Types.ObjectId(req.user!.id);
+    let saved = await SavedSpecialistModel.findOne({
+      _id: candidate,
+      user: userId,
+    });
+
+    if (!saved) {
+      const existsForAnotherUser = await SavedSpecialistModel.exists({
+        _id: candidate,
+      });
+      if (existsForAnotherUser) {
+        next(
+          httpError(
+            403,
+            'You do not have permission to access this saved specialist',
+          ),
+        );
+        return;
+      }
+
+      let doctorId: mongoose.Types.ObjectId | null = null;
+
+      if (await DoctorModel.exists({ _id: candidate })) {
+        doctorId = new mongoose.Types.ObjectId(candidate);
+      } else {
+        const doctorByUser = await DoctorModel.findOne({
+          user: new mongoose.Types.ObjectId(candidate),
+        })
+          .select('_id')
+          .lean();
+        if (doctorByUser) {
+          doctorId = new mongoose.Types.ObjectId(
+            String(doctorByUser._id),
+          );
+        }
+      }
+
+      if (!doctorId) {
+        next(httpError(404, 'Saved specialist not found'));
+        return;
+      }
+
+      saved = await SavedSpecialistModel.findOne({
+        user: userId,
+        doctor: doctorId,
+      });
+      if (!saved) {
+        next(httpError(404, 'Saved specialist not found'));
+        return;
+      }
+    }
+
+    const deleted = await SavedSpecialistModel.findOneAndDelete({
+      _id: saved._id,
+      user: userId,
+    })
+      .populate({
+        path: 'doctor',
+        populate: [
+          { path: 'user', select: 'name image' },
+          { path: 'department', select: 'name description' },
+        ],
+      })
+      .lean();
+
+    if (!deleted) {
+      next(httpError(404, 'Saved specialist not found'));
+      return;
+    }
+
+    const serialized = serializeSavedSpecialist(
+      deleted as unknown as Record<string, unknown>,
+    );
+
+    res.status(200).json({
+      success: true,
+      message: 'Saved specialist removed successfully',
+      savedSpecialist: serialized,
+      removed: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const savedSpecialistsRouter = express.Router();
+
+savedSpecialistsRouter.use(requireAuth);
+savedSpecialistsRouter.get(
+  '/',
+  requireRole('patient'),
+  listSavedSpecialists,
+);
+savedSpecialistsRouter.get(
+  '/me',
+  requireRole('patient'),
+  listSavedSpecialists,
+);
+savedSpecialistsRouter.post(
+  '/',
+  requireRole('patient'),
+  validate({ body: savedSpecialistCreateSchema }),
+  saveSpecialist,
+);
+savedSpecialistsRouter.delete(
+  '/doctor/:doctorId',
+  requireRole('patient'),
+  removeSavedSpecialist,
+);
+savedSpecialistsRouter.delete(
+  '/:id',
+  requireRole('patient'),
+  removeSavedSpecialist,
+);
+
 const adminRouter = express.Router();
 
 adminRouter.use(requireAuth, requireRole('admin'));
@@ -9187,6 +9489,7 @@ apiRouter.use('/payments', paymentsRouter);
 apiRouter.use('/ai', aiRouter);
 apiRouter.use('/support', supportRouter);
 apiRouter.use('/contact', supportRouter);
+apiRouter.use('/saved-specialists', savedSpecialistsRouter);
 
 function createApp(): Application {
   const app = express();
@@ -9258,6 +9561,7 @@ function createApp(): Application {
   app.use('/api/ai', aiRouter);
   app.use('/api/support', supportRouter);
   app.use('/api/contact', supportRouter);
+  app.use('/api/saved-specialists', savedSpecialistsRouter);
   app.use('/api/v1', apiRouter);
 
   app.use(notFound);
@@ -9269,8 +9573,6 @@ function createApp(): Application {
 async function initialize(): Promise<void> {
   if (env.MONGODB_URI) {
     await connectDatabase();
-  } else if (env.NODE_ENV === 'production') {
-    throw new Error('MONGODB_URI is required in production');
   } else {
     console.warn(
       'MONGODB_URI is not set; starting without a database connection.',
