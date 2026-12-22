@@ -367,7 +367,7 @@ const appointmentSchema = new Schema(
     },
     status: {
       type: String,
-      enum: ['pending', 'confirmed', 'completed', 'cancelled'],
+      enum: ['pending', 'confirmed', 'in_progress', 'completed', 'cancelled'],
       default: 'pending',
     },
     reason: {
@@ -1214,38 +1214,80 @@ async function loadAppointment(
   }
 }
 
-function requireAppointmentAccess(
+async function requireAppointmentAccess(
   req: Request,
   res: Response,
   next: NextFunction,
-): void {
-  if (!req.user) {
-    next(httpError(401, 'Authentication required'));
-    return;
+): Promise<void> {
+  try {
+    if (!req.user) {
+      next(httpError(401, 'Authentication required'));
+      return;
+    }
+
+    const appointment = res.locals.appointment as
+      | { patient?: unknown; doctor?: unknown }
+      | undefined;
+
+    if (!appointment) {
+      next(httpError(404, 'Appointment not found'));
+      return;
+    }
+
+    if (req.user.role === 'admin') {
+      next();
+      return;
+    }
+
+    if (req.user.role === 'patient') {
+      if (String(appointment.patient) !== req.user.id) {
+        next(httpError(403, 'You do not have access to this appointment'));
+        return;
+      }
+      next();
+      return;
+    }
+
+    if (req.user.role === 'operator') {
+      const doctor = await DoctorModel.findOne({
+        user: new mongoose.Types.ObjectId(req.user.id),
+      })
+        .select('_id')
+        .lean();
+
+      if (!doctor) {
+        next(httpError(403, 'Doctor profile not found'));
+        return;
+      }
+
+      if (String(appointment.doctor) !== String(doctor._id)) {
+        next(
+          httpError(
+            403,
+            'You do not have permission to access this appointment',
+          ),
+        );
+        return;
+      }
+
+      res.locals.sessionDoctor = doctor;
+      next();
+      return;
+    }
+
+    next(httpError(403, 'Insufficient permissions'));
+  } catch (error) {
+    next(error);
   }
-
-  const appointment = res.locals.appointment as
-    | { patient?: unknown }
-    | undefined;
-
-  if (!appointment) {
-    next(httpError(404, 'Appointment not found'));
-    return;
-  }
-
-  if (
-    req.user.role === 'patient' &&
-    String(appointment.patient) !== req.user.id
-  ) {
-    next(httpError(403, 'You do not have access to this appointment'));
-    return;
-  }
-
-  next();
 }
 
 type SlotStatus = 'available' | 'booked' | 'cancelled' | 'blocked';
-type AppointmentStatus = 'pending' | 'confirmed' | 'completed' | 'cancelled';
+type AppointmentStatus =
+  | 'pending'
+  | 'confirmed'
+  | 'in_progress'
+  | 'completed'
+  | 'cancelled';
 
 const SLOT_STATUSES: SlotStatus[] = [
   'available',
@@ -1256,9 +1298,27 @@ const SLOT_STATUSES: SlotStatus[] = [
 const APPOINTMENT_STATUSES: AppointmentStatus[] = [
   'pending',
   'confirmed',
+  'in_progress',
   'completed',
   'cancelled',
 ];
+const UPCOMING_APPOINTMENT_STATUSES: AppointmentStatus[] = [
+  'pending',
+  'confirmed',
+  'in_progress',
+];
+const CANCELLABLE_APPOINTMENT_STATUSES: AppointmentStatus[] = [
+  'pending',
+  'confirmed',
+];
+const APPOINTMENT_TRANSITIONS: Record<AppointmentStatus, AppointmentStatus[]> =
+  {
+    pending: ['confirmed', 'in_progress'],
+    confirmed: ['in_progress'],
+    in_progress: ['completed'],
+    completed: [],
+    cancelled: [],
+  };
 
 function isSlotStatus(value: unknown): value is SlotStatus {
   return (
@@ -1272,6 +1332,10 @@ function isAppointmentStatus(value: unknown): value is AppointmentStatus {
     typeof value === 'string' &&
     (APPOINTMENT_STATUSES as string[]).includes(value)
   );
+}
+
+function isCancellableAppointmentStatus(status: AppointmentStatus): boolean {
+  return CANCELLABLE_APPOINTMENT_STATUSES.includes(status);
 }
 
 const appointmentBookingSchema = z
@@ -1506,6 +1570,381 @@ async function bookAppointment(
   }
 }
 
+const appointmentUpdateSchema = z
+  .object({
+    status: z
+      .enum(['pending', 'confirmed', 'in_progress', 'completed', 'cancelled'])
+      .optional(),
+    reason: z.string().trim().max(1000).optional(),
+    cancellationReason: z.string().trim().max(1000).optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one appointment field is required',
+  });
+
+const appointmentStatusUpdateSchema = z
+  .object({
+    status: z.enum([
+      'pending',
+      'confirmed',
+      'in_progress',
+      'completed',
+      'cancelled',
+    ]),
+  })
+  .strict();
+
+const appointmentCancelSchema = z
+  .object({
+    cancellationReason: z.string().trim().max(1000).optional(),
+  })
+  .strict();
+
+function applyAppointmentStatusFilter(
+  filter: mongoose.QueryFilter<Appointment>,
+  raw: unknown,
+): void {
+  if (raw === undefined) {
+    return;
+  }
+
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    throw httpError(400, 'Invalid appointment status filter');
+  }
+
+  const value = raw.trim().toLowerCase();
+  if (value === 'all') {
+    return;
+  }
+
+  if (value === 'upcoming' || value === 'active') {
+    filter.status = {
+      $in: [...UPCOMING_APPOINTMENT_STATUSES],
+    };
+    return;
+  }
+
+  if (isAppointmentStatus(value)) {
+    filter.status = value;
+    return;
+  }
+
+  throw httpError(400, 'Invalid appointment status filter');
+}
+
+function applyRequestedStatusFilter(
+  req: Request,
+  filter: mongoose.QueryFilter<Appointment>,
+  forcedScope?: 'upcoming' | 'completed',
+): void {
+  if (forcedScope) {
+    applyAppointmentStatusFilter(filter, forcedScope);
+    return;
+  }
+
+  const scope = getQueryString(
+    req.query.status ?? req.query.scope ?? req.query.type ?? req.query.view,
+  );
+  if (scope !== undefined) {
+    applyAppointmentStatusFilter(filter, scope);
+  }
+
+  if (req.query.upcoming !== undefined) {
+    const upcoming = parseBooleanQuery(req.query.upcoming, 'upcoming');
+    if (upcoming === true) {
+      applyAppointmentStatusFilter(filter, 'upcoming');
+    }
+  }
+}
+
+async function listAppointments(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  forcedScope?: 'upcoming' | 'completed',
+): Promise<void> {
+  try {
+    const user = req.user!;
+    const filter: mongoose.QueryFilter<Appointment> = {};
+
+    if (user.role === 'patient') {
+      filter.patient = new mongoose.Types.ObjectId(user.id);
+    } else if (user.role === 'operator') {
+      const doctor = await DoctorModel.findOne({
+        user: new mongoose.Types.ObjectId(user.id),
+      })
+        .select('_id')
+        .lean();
+
+      if (!doctor) {
+        next(httpError(403, 'Doctor profile not found'));
+        return;
+      }
+      filter.doctor = doctor._id;
+    }
+
+    applyRequestedStatusFilter(req, filter, forcedScope);
+
+    const appointments = await AppointmentModel.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: appointments.length,
+      appointments,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function listOperatorQueue(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctor = await DoctorModel.findOne({
+      user: new mongoose.Types.ObjectId(req.user!.id),
+    })
+      .select('_id')
+      .lean();
+
+    if (!doctor) {
+      next(httpError(403, 'Doctor profile not found'));
+      return;
+    }
+
+    const filter: mongoose.QueryFilter<Appointment> = {
+      doctor: doctor._id,
+    };
+    applyRequestedStatusFilter(req, filter);
+
+    const appointments = await AppointmentModel.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: appointments.length,
+      appointments,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function cancelAppointment(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const parsed = appointmentCancelSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      next(httpError(400, formatZodError(parsed.error)));
+      return;
+    }
+
+    const appointment = res.locals.appointment as Record<string, unknown>;
+    const currentStatus = isAppointmentStatus(appointment.status)
+      ? appointment.status
+      : 'pending';
+
+    if (!isCancellableAppointmentStatus(currentStatus)) {
+      next(
+        httpError(
+          400,
+          `Appointments with '${currentStatus}' status cannot be cancelled`,
+        ),
+      );
+      return;
+    }
+
+    const updates: Record<string, unknown> = { status: 'cancelled' };
+    if (parsed.data.cancellationReason !== undefined) {
+      updates.cancellationReason = parsed.data.cancellationReason;
+    }
+
+    const updated = await AppointmentModel.findOneAndUpdate(
+      {
+        _id: appointment._id,
+        status: { $in: [...CANCELLABLE_APPOINTMENT_STATUSES] },
+      },
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    ).lean();
+
+    if (!updated) {
+      next(
+        httpError(400, 'Appointment is no longer eligible for cancellation'),
+      );
+      return;
+    }
+
+    await AppointmentSlotModel.updateOne(
+      { _id: appointment.slot, status: 'booked' },
+      { $set: { status: 'available' } },
+    );
+
+    res.status(200).json({
+      success: true,
+      message: 'Appointment cancelled successfully',
+      appointment: updated,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function updateAppointment(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const rawId = req.params.id;
+    if (typeof rawId !== 'string' || !mongoose.isValidObjectId(rawId)) {
+      next(httpError(400, 'Invalid appointment id'));
+      return;
+    }
+    const id = rawId;
+
+    const appointment = res.locals.appointment as Record<string, unknown>;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const user = req.user!;
+    const currentStatus = isAppointmentStatus(appointment.status)
+      ? appointment.status
+      : 'pending';
+    const requestedStatus = body.status;
+    const updates: Record<string, unknown> = {};
+
+    if (requestedStatus !== undefined) {
+      if (!isAppointmentStatus(requestedStatus)) {
+        next(httpError(400, 'Invalid appointment status'));
+        return;
+      }
+
+      if (user.role === 'patient') {
+        if (requestedStatus !== 'cancelled') {
+          next(
+            httpError(
+              403,
+              'Patients can only cancel their own appointments',
+            ),
+          );
+          return;
+        }
+
+        if (!isCancellableAppointmentStatus(currentStatus)) {
+          next(
+            httpError(
+              400,
+              `Appointments with '${currentStatus}' status cannot be cancelled`,
+            ),
+          );
+          return;
+        }
+
+        updates.status = 'cancelled';
+      } else {
+        if (currentStatus === requestedStatus) {
+          next(
+            httpError(400, `Appointment is already ${currentStatus}`),
+          );
+          return;
+        }
+
+        if (
+          !APPOINTMENT_TRANSITIONS[currentStatus].includes(requestedStatus)
+        ) {
+          next(
+            httpError(
+              400,
+              `Invalid appointment status transition from ${currentStatus} to ${requestedStatus}`,
+            ),
+          );
+          return;
+        }
+
+        updates.status = requestedStatus;
+      }
+    }
+
+    if (user.role !== 'patient' || requestedStatus === undefined) {
+      if (typeof body.reason === 'string') {
+        updates.reason = body.reason;
+      }
+      if (typeof body.cancellationReason === 'string') {
+        updates.cancellationReason = body.cancellationReason;
+      }
+    } else if (typeof body.cancellationReason === 'string') {
+      updates.cancellationReason = body.cancellationReason;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      next(httpError(400, 'No valid fields to update'));
+      return;
+    }
+
+    if (updates.status === 'cancelled' && user.role === 'patient') {
+      const updated = await AppointmentModel.findOneAndUpdate(
+        {
+          _id: id,
+          status: { $in: [...CANCELLABLE_APPOINTMENT_STATUSES] },
+        },
+        { $set: updates },
+        { returnDocument: 'after', runValidators: true },
+      ).lean();
+
+      if (!updated) {
+        next(
+          httpError(
+            400,
+            'Appointment is no longer eligible for cancellation',
+          ),
+        );
+        return;
+      }
+
+      await AppointmentSlotModel.updateOne(
+        { _id: appointment.slot, status: 'booked' },
+        { $set: { status: 'available' } },
+      );
+
+      res.status(200).json({
+        success: true,
+        message: 'Appointment cancelled successfully',
+        appointment: updated,
+      });
+      return;
+    }
+
+    const updated = await AppointmentModel.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    ).lean();
+
+    if (!updated) {
+      next(httpError(404, 'Appointment not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Appointment updated successfully',
+      appointment: updated,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
 const appointmentsRouter = express.Router();
 
 appointmentsRouter.use(requireAuth);
@@ -1517,24 +1956,39 @@ appointmentsRouter.post(
   bookAppointment,
 );
 
-appointmentsRouter.get('/', async (req, res, next) => {
-  try {
-    const user = req.user!;
-    const filter =
-      user.role === 'patient'
-        ? { patient: new mongoose.Types.ObjectId(user.id) }
-        : {};
+appointmentsRouter.get('/queue', requireRole('operator'), listOperatorQueue);
+appointmentsRouter.get('/upcoming', (req, res, next) =>
+  listAppointments(req, res, next, 'upcoming'),
+);
+appointmentsRouter.get('/completed', (req, res, next) =>
+  listAppointments(req, res, next, 'completed'),
+);
+appointmentsRouter.get('/', (req, res, next) =>
+  listAppointments(req, res, next),
+);
 
-    const appointments = await AppointmentModel.find(filter)
-      .sort({ createdAt: -1 })
-      .limit(100)
-      .lean();
-
-    res.status(200).json({ success: true, appointments });
-  } catch (error) {
-    next(error);
-  }
-});
+appointmentsRouter.patch(
+  '/:id/cancel',
+  requireRole('patient'),
+  loadAppointment,
+  requireAppointmentAccess,
+  cancelAppointment,
+);
+appointmentsRouter.post(
+  '/:id/cancel',
+  requireRole('patient'),
+  loadAppointment,
+  requireAppointmentAccess,
+  cancelAppointment,
+);
+appointmentsRouter.patch(
+  '/:id/status',
+  requireRole('operator', 'admin'),
+  loadAppointment,
+  requireAppointmentAccess,
+  validate({ body: appointmentStatusUpdateSchema }),
+  updateAppointment,
+);
 
 appointmentsRouter.get(
   '/:id',
@@ -1552,48 +2006,14 @@ appointmentsRouter.patch(
   '/:id',
   loadAppointment,
   requireAppointmentAccess,
-  async (req, res, next) => {
-    try {
-      const body = (req.body ?? {}) as Record<string, unknown>;
-      const updates: Record<string, unknown> = {};
-
-      if (typeof body.reason === 'string') {
-        updates.reason = body.reason;
-      }
-      if (typeof body.cancellationReason === 'string') {
-        updates.cancellationReason = body.cancellationReason;
-      }
-
-      if (req.user!.role !== 'patient' && body.status !== undefined) {
-        if (!isAppointmentStatus(body.status)) {
-          next(httpError(400, 'Invalid appointment status'));
-          return;
-        }
-        updates.status = body.status;
-      }
-
-      if (Object.keys(updates).length === 0) {
-        next(httpError(400, 'No valid fields to update'));
-        return;
-      }
-
-      const appointment = await AppointmentModel.findByIdAndUpdate(
-        req.params.id,
-        { $set: updates },
-        { new: true, runValidators: true },
-      ).lean();
-
-      res.status(200).json({ success: true, appointment });
-    } catch (error) {
-      next(error);
-    }
-  },
+  validate({ body: appointmentUpdateSchema }),
+  updateAppointment,
 );
 
 appointmentsRouter.delete(
   '/:id',
+  requireRole('admin'),
   loadAppointment,
-  requireAppointmentAccess,
   async (req, res, next) => {
     try {
       const appointment = await AppointmentModel.findByIdAndDelete(
