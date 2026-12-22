@@ -1,24 +1,29 @@
 import type { NextFunction, Request, Response } from 'express';
 
-interface HttpError extends Error {
-  statusCode?: number;
-}
+import { isHttpError } from '../utils/errors';
 
 export function errorHandler(
-  err: HttpError,
+  err: unknown,
   _req: Request,
   res: Response,
   _next: NextFunction,
 ): void {
   const statusCode =
-    err.statusCode && err.statusCode >= 400 ? err.statusCode : 500;
+    isHttpError(err) && err.status >= 400 && err.status < 600 ? err.status : 500;
+
+  const message =
+    statusCode >= 500
+      ? 'Internal server error'
+      : err instanceof Error
+        ? err.message
+        : 'Request failed';
 
   if (statusCode >= 500) {
-    console.error(err.stack ?? err.message);
+    console.error(err);
   }
 
   res.status(statusCode).json({
     success: false,
-    message: statusCode >= 500 ? 'Internal server error' : err.message,
+    message,
   });
 }

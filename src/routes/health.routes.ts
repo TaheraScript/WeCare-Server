@@ -1,15 +1,7 @@
 import { Router } from 'express';
 
-import { getDatabaseStatus } from '../config/database';
+import { getHealth } from '../controllers/health.controller';
 
 export const healthRouter = Router();
 
-healthRouter.get('/', (_req, res) => {
-  res.json({
-    success: true,
-    status: 'ok',
-    database: getDatabaseStatus(),
-    uptime: process.uptime(),
-    timestamp: new Date().toISOString(),
-  });
-});
+healthRouter.get('/', getHealth);

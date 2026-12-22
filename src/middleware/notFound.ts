@@ -1,8 +1,7 @@
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 
-export function notFound(req: Request, res: Response): void {
-  res.status(404).json({
-    success: false,
-    message: `Route ${req.method} ${req.originalUrl} not found`,
-  });
+import { httpError } from '../utils/errors';
+
+export function notFound(req: Request, _res: Response, next: NextFunction): void {
+  next(httpError(404, `Route ${req.method} ${req.originalUrl} not found`));
 }
