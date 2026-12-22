@@ -8,7 +8,18 @@ The entire server implementation is intentionally kept in the root `index.ts` fi
 
 - **Production API:** `https://we-care-server-murex.vercel.app`
 - **Health check:** `https://we-care-server-murex.vercel.app/api/v1/health`
+- **Production frontend:** `https://we-care-gamma-bay.vercel.app`
 - **Production CORS origin configured for:** `https://we-care-gamma-bay.vercel.app`
+
+## Test Credentials
+
+| Role | Email | Password |
+| --- | --- | --- |
+| Admin | `admin@caresync.com` | `Admin@1234` |
+| Doctor / Operator | `doctor@wecare.health` | `Doctor@1234` |
+| Patient | `patient@wecare.health` | `Patient@1234` |
+
+The operator account has a verified Cardiology doctor profile with upcoming consultation slots. Admin accounts cannot be created through public registration; use the seeded admin account above.
 
 ## Technologies
 
