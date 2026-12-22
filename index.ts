@@ -759,6 +759,11 @@ const supportTicketSchema = new Schema(
       enum: ['low', 'medium', 'high'],
       default: 'medium',
     },
+    adminResponse: {
+      type: String,
+      trim: true,
+      maxlength: 5000,
+    },
   },
   { timestamps: true, collection: 'support_tickets' },
 );
@@ -8699,6 +8704,317 @@ aiRouter.post(
   healthAssistant,
 );
 
+const SUPPORT_TICKET_STATUSES = [
+  'open',
+  'in_progress',
+  'resolved',
+  'closed',
+] as const;
+const SUPPORT_TICKET_PRIORITIES = ['low', 'medium', 'high'] as const;
+
+type SupportTicketStatus = (typeof SUPPORT_TICKET_STATUSES)[number];
+type SupportTicketPriority = (typeof SUPPORT_TICKET_PRIORITIES)[number];
+
+function isSupportTicketStatus(
+  value: unknown,
+): value is SupportTicketStatus {
+  return (
+    typeof value === 'string' &&
+    (SUPPORT_TICKET_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+function isSupportTicketPriority(
+  value: unknown,
+): value is SupportTicketPriority {
+  return (
+    typeof value === 'string' &&
+    (SUPPORT_TICKET_PRIORITIES as readonly string[]).includes(value)
+  );
+}
+
+const supportTicketCreateSchema = z
+  .object({
+    name: z.string().trim().min(2).max(100),
+    email: z
+      .string()
+      .trim()
+      .max(254)
+      .regex(/^\S+@\S+\.\S+$/, 'Invalid email address')
+      .transform((value) => value.toLowerCase()),
+    subject: z.string().trim().min(2).max(200),
+    message: z.string().trim().min(5).max(5000),
+    priority: z.enum(['low', 'medium', 'high']).optional(),
+  })
+  .strict();
+
+const supportTicketUpdateSchema = z
+  .object({
+    status: z.enum(['open', 'in_progress', 'resolved', 'closed']).optional(),
+    priority: z.enum(['low', 'medium', 'high']).optional(),
+    adminResponse: z.string().trim().max(5000).nullable().optional(),
+    response: z.string().trim().max(5000).nullable().optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one support ticket field is required',
+  });
+
+function serializeSupportTicket(ticket: Record<string, unknown>) {
+  return {
+    id: String(ticket._id),
+    ticketNumber: `WC-SUP-${String(ticket._id).slice(-8).toUpperCase()}`,
+    name: ticket.name ?? null,
+    email: ticket.email ?? null,
+    subject: ticket.subject ?? null,
+    message: ticket.message ?? null,
+    status: ticket.status ?? 'open',
+    priority: ticket.priority ?? 'medium',
+    adminResponse: ticket.adminResponse ?? null,
+    response: ticket.adminResponse ?? null,
+    createdAt: ticket.createdAt ?? null,
+    updatedAt: ticket.updatedAt ?? null,
+  };
+}
+
+async function createSupportTicket(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const ticket = await SupportTicketModel.create({
+      name: body.name,
+      email: body.email,
+      subject: body.subject,
+      message: body.message,
+      priority: body.priority ?? 'medium',
+      status: 'open',
+    } as unknown as Partial<SupportTicket>);
+
+    const serialized = serializeSupportTicket(
+      ticket.toObject() as unknown as Record<string, unknown>,
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Support request submitted successfully',
+      ticketId: serialized.id,
+      ticket: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function listSupportTickets(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const filter: mongoose.QueryFilter<SupportTicket> = {};
+
+    const status = getQueryString(req.query.status)?.toLowerCase();
+    if (status !== undefined && status !== 'all') {
+      if (!isSupportTicketStatus(status)) {
+        next(httpError(400, 'Invalid support ticket status filter'));
+        return;
+      }
+      filter.status = status;
+    }
+
+    const priority = getQueryString(req.query.priority)?.toLowerCase();
+    if (priority !== undefined && priority !== 'all') {
+      if (!isSupportTicketPriority(priority)) {
+        next(httpError(400, 'Invalid support ticket priority filter'));
+        return;
+      }
+      filter.priority = priority;
+    }
+
+    const email = getQueryString(req.query.email)?.toLowerCase();
+    if (email !== undefined) {
+      filter.email = email;
+    }
+
+    const search = getQueryString(req.query.search ?? req.query.q);
+    if (search) {
+      const pattern = { $regex: escapeRegExp(search), $options: 'i' };
+      filter.$or = [
+        { name: pattern },
+        { email: pattern },
+        { subject: pattern },
+        { message: pattern },
+      ];
+    }
+
+    const page = parsePageQuery(req.query.page);
+    const limit = parseLimitQuery(req.query.limit, 100, 200);
+    const skip = (page - 1) * limit;
+
+    const [total, tickets] = await Promise.all([
+      SupportTicketModel.countDocuments(filter),
+      SupportTicketModel.find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
+
+    const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+
+    res.status(200).json({
+      success: true,
+      count: tickets.length,
+      page,
+      limit,
+      total,
+      totalPages,
+      pagination: {
+        page,
+        limit,
+        skip,
+        total,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPreviousPage: page > 1 && totalPages > 0,
+      },
+      tickets: tickets.map((ticket) =>
+        serializeSupportTicket(
+          ticket as unknown as Record<string, unknown>,
+        ),
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getSupportTicket(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid support ticket id'));
+      return;
+    }
+
+    const ticket = await SupportTicketModel.findById(id).lean();
+    if (!ticket) {
+      next(httpError(404, 'Support ticket not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      ticket: serializeSupportTicket(
+        ticket as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function updateSupportTicket(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid support ticket id'));
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const updates: Record<string, unknown> = {};
+
+    if (body.status !== undefined) {
+      updates.status = body.status;
+    }
+    if (body.priority !== undefined) {
+      updates.priority = body.priority;
+    }
+
+    const adminResponse =
+      body.adminResponse !== undefined ? body.adminResponse : body.response;
+    if (adminResponse !== undefined) {
+      updates.adminResponse = adminResponse;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      next(httpError(400, 'No valid support ticket fields to update'));
+      return;
+    }
+
+    const ticket = await SupportTicketModel.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    ).lean();
+
+    if (!ticket) {
+      next(httpError(404, 'Support ticket not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Support ticket updated successfully',
+      ticket: serializeSupportTicket(
+        ticket as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function deleteSupportTicket(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid support ticket id'));
+      return;
+    }
+
+    const ticket = await SupportTicketModel.findByIdAndDelete(id).lean();
+    if (!ticket) {
+      next(httpError(404, 'Support ticket not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Support ticket deleted successfully',
+      ticket: serializeSupportTicket(
+        ticket as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const supportRouter = express.Router();
+
+supportRouter.post(
+  '/',
+  validate({ body: supportTicketCreateSchema }),
+  createSupportTicket,
+);
+
 const adminRouter = express.Router();
 
 adminRouter.use(requireAuth, requireRole('admin'));
@@ -8818,6 +9134,24 @@ adminRouter.get(
   requirePaymentAccess,
   getPaymentById,
 );
+
+adminRouter.get('/support-tickets', listSupportTickets);
+adminRouter.get('/support-tickets/:id', getSupportTicket);
+adminRouter.patch(
+  '/support-tickets/:id',
+  validate({ body: supportTicketUpdateSchema }),
+  updateSupportTicket,
+);
+adminRouter.delete('/support-tickets/:id', deleteSupportTicket);
+adminRouter.get('/support', listSupportTickets);
+adminRouter.get('/support/:id', getSupportTicket);
+adminRouter.patch(
+  '/support/:id',
+  validate({ body: supportTicketUpdateSchema }),
+  updateSupportTicket,
+);
+adminRouter.delete('/support/:id', deleteSupportTicket);
+
 adminRouter.use((req, res) => {
   res.status(200).json({
     success: true,
@@ -8851,6 +9185,8 @@ apiRouter.use('/patients', patientHistoryRouter);
 apiRouter.use('/analytics', analyticsRouter);
 apiRouter.use('/payments', paymentsRouter);
 apiRouter.use('/ai', aiRouter);
+apiRouter.use('/support', supportRouter);
+apiRouter.use('/contact', supportRouter);
 
 function createApp(): Application {
   const app = express();
@@ -8920,6 +9256,8 @@ function createApp(): Application {
   app.use('/api/admin', adminRouter);
   app.use('/api/payments', paymentsRouter);
   app.use('/api/ai', aiRouter);
+  app.use('/api/support', supportRouter);
+  app.use('/api/contact', supportRouter);
   app.use('/api/v1', apiRouter);
 
   app.use(notFound);
