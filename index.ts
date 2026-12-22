@@ -20,6 +20,7 @@ import createHttpError from 'http-errors';
 import type { Db, MongoClient } from 'mongodb';
 import mongoose, { model, Schema, type InferSchemaType } from 'mongoose';
 import multer from 'multer';
+import Stripe from 'stripe';
 import { z, ZodError, type ZodType } from 'zod';
 
 dotenv.config();
@@ -65,6 +66,26 @@ if (Boolean(googleClientId) !== Boolean(googleClientSecret)) {
   );
 }
 
+const stripeCurrency =
+  process.env.STRIPE_CURRENCY?.trim().toLowerCase() || 'usd';
+if (!/^[a-z]{3}$/.test(stripeCurrency)) {
+  throw new Error('STRIPE_CURRENCY must be a 3-letter ISO currency code');
+}
+
+const stripeApiPortRaw = process.env.STRIPE_API_PORT?.trim();
+let stripeApiPort: number | undefined;
+if (stripeApiPortRaw) {
+  const parsedPort = Number(stripeApiPortRaw);
+  if (
+    !Number.isInteger(parsedPort) ||
+    parsedPort <= 0 ||
+    parsedPort > 65535
+  ) {
+    throw new Error(`Invalid STRIPE_API_PORT value: "${stripeApiPortRaw}"`);
+  }
+  stripeApiPort = parsedPort;
+}
+
 const env = Object.freeze({
   NODE_ENV: process.env.NODE_ENV ?? 'development',
   PORT: port,
@@ -77,6 +98,15 @@ const env = Object.freeze({
   GOOGLE_CLIENT_SECRET: googleClientSecret,
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN?.trim() || '7d',
   IMGBB_API_KEY: process.env.IMGBB_API_KEY?.trim() || undefined,
+  STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY?.trim() || undefined,
+  STRIPE_WEBHOOK_SECRET:
+    process.env.STRIPE_WEBHOOK_SECRET?.trim() || undefined,
+  STRIPE_CURRENCY: stripeCurrency,
+  STRIPE_SUCCESS_URL: process.env.STRIPE_SUCCESS_URL?.trim() || undefined,
+  STRIPE_CANCEL_URL: process.env.STRIPE_CANCEL_URL?.trim() || undefined,
+  STRIPE_API_HOST: process.env.STRIPE_API_HOST?.trim() || undefined,
+  STRIPE_API_PORT: stripeApiPort,
+  STRIPE_API_PROTOCOL: process.env.STRIPE_API_PROTOCOL?.trim() || undefined,
 });
 
 const IMGBB_UPLOAD_URL =
@@ -502,7 +532,37 @@ const paymentSchema = new Schema(
       unique: true,
       sparse: true,
     },
+    bookingReference: {
+      type: String,
+      trim: true,
+    },
+    stripeSessionId: {
+      type: String,
+      trim: true,
+      unique: true,
+      sparse: true,
+    },
+    stripePaymentIntentId: {
+      type: String,
+      trim: true,
+      unique: true,
+      sparse: true,
+    },
+    stripeCheckoutUrl: {
+      type: String,
+      trim: true,
+    },
+    lastStripeEventId: {
+      type: String,
+      trim: true,
+    },
     paidAt: {
+      type: Date,
+    },
+    failedAt: {
+      type: Date,
+    },
+    cancelledAt: {
       type: Date,
     },
   },
@@ -511,6 +571,7 @@ const paymentSchema = new Schema(
 
 paymentSchema.index({ patient: 1, createdAt: -1 });
 paymentSchema.index({ status: 1, createdAt: -1 });
+paymentSchema.index({ bookingReference: 1 });
 
 type Payment = InferSchemaType<typeof paymentSchema>;
 const PaymentModel = model<Payment>('Payment', paymentSchema);
@@ -7044,6 +7105,769 @@ specialtiesRouter.delete(
   deleteSpecialty,
 );
 
+const paymentCheckoutSchema = z
+  .object({
+    appointmentId: objectIdSchema.optional(),
+    appointment: objectIdSchema.optional(),
+  })
+  .refine((data) => Boolean(data.appointmentId ?? data.appointment), {
+    message: 'appointmentId is required',
+  });
+
+let stripeClient: Stripe | undefined;
+
+function getStripe(): Stripe {
+  if (!env.STRIPE_SECRET_KEY) {
+    throw httpError(503, 'Stripe payment service is not configured');
+  }
+
+  if (!stripeClient) {
+    const config: {
+      host?: string;
+      port?: number;
+      protocol?: 'http' | 'https';
+    } = {};
+
+    if (env.STRIPE_API_HOST) {
+      config.host = env.STRIPE_API_HOST;
+    }
+    if (env.STRIPE_API_PORT) {
+      config.port = env.STRIPE_API_PORT;
+    }
+    if (
+      env.STRIPE_API_PROTOCOL === 'http' ||
+      env.STRIPE_API_PROTOCOL === 'https'
+    ) {
+      config.protocol = env.STRIPE_API_PROTOCOL;
+    }
+
+    stripeClient = new Stripe(
+      env.STRIPE_SECRET_KEY,
+      Object.keys(config).length > 0 ? config : undefined,
+    );
+  }
+
+  return stripeClient;
+}
+
+function getFrontendBaseUrl(): string {
+  const origin =
+    env.CORS_ORIGIN === '*'
+      ? 'http://localhost:3000'
+      : env.CORS_ORIGIN.split(',')[0]?.trim() || 'http://localhost:3000';
+  return origin.replace(/\/+$/, '');
+}
+
+function serializePayment(payment: Record<string, unknown>) {
+  return {
+    id: String(payment._id),
+    appointment: payment.appointment ? String(payment.appointment) : null,
+    patient: payment.patient ? String(payment.patient) : null,
+    bookingReference: payment.bookingReference ?? null,
+    amount: payment.amount ?? 0,
+    currency: payment.currency ?? 'USD',
+    method: payment.method ?? null,
+    status: payment.status ?? 'pending',
+    transactionId: payment.transactionId ?? null,
+    sessionId: payment.stripeSessionId ?? null,
+    stripeSessionId: payment.stripeSessionId ?? null,
+    stripePaymentIntentId: payment.stripePaymentIntentId ?? null,
+    checkoutUrl: payment.stripeCheckoutUrl ?? null,
+    paidAt: payment.paidAt ?? null,
+    failedAt: payment.failedAt ?? null,
+    cancelledAt: payment.cancelledAt ?? null,
+    createdAt: payment.createdAt ?? null,
+    updatedAt: payment.updatedAt ?? null,
+  };
+}
+
+async function createCheckoutSession(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const appointmentIdRaw = body.appointmentId ?? body.appointment;
+
+    if (
+      typeof appointmentIdRaw !== 'string' ||
+      !mongoose.isValidObjectId(appointmentIdRaw)
+    ) {
+      next(httpError(400, 'Invalid appointment id'));
+      return;
+    }
+
+    const appointment = await AppointmentModel.findById(
+      appointmentIdRaw,
+    ).lean();
+    if (!appointment) {
+      next(httpError(404, 'Appointment not found'));
+      return;
+    }
+
+    if (String(appointment.patient) !== req.user!.id) {
+      next(
+        httpError(403, 'You can only pay for your own appointments'),
+      );
+      return;
+    }
+
+    const appointmentStatus = String(appointment.status ?? '');
+    if (appointmentStatus === 'cancelled') {
+      next(httpError(409, 'Cancelled appointments cannot be paid'));
+      return;
+    }
+    if (!['pending', 'confirmed'].includes(appointmentStatus)) {
+      next(
+        httpError(
+          409,
+          `Appointment with status '${appointmentStatus}' is not eligible for payment`,
+        ),
+      );
+      return;
+    }
+
+    if (
+      typeof appointment.consultationFee !== 'number' ||
+      appointment.consultationFee <= 0
+    ) {
+      next(
+        httpError(400, 'Appointment does not have a valid payable amount'),
+      );
+      return;
+    }
+
+    const amount = appointment.consultationFee;
+    const currency = env.STRIPE_CURRENCY;
+    const currencyUpper = currency.toUpperCase();
+    const bookingReference = String(appointment._id);
+
+    const existingPayment = await PaymentModel.findOne({
+      appointment: appointment._id,
+    }).lean();
+
+    if (existingPayment?.status === 'paid') {
+      next(httpError(409, 'Appointment has already been paid'));
+      return;
+    }
+    if (existingPayment?.status === 'refunded') {
+      next(httpError(409, 'Appointment payment has already been refunded'));
+      return;
+    }
+    if (
+      existingPayment?.status === 'pending' &&
+      typeof existingPayment.stripeCheckoutUrl === 'string' &&
+      existingPayment.stripeCheckoutUrl.length > 0
+    ) {
+      res.status(200).json({
+        success: true,
+        message: 'Checkout session already exists',
+        checkoutUrl: existingPayment.stripeCheckoutUrl,
+        url: existingPayment.stripeCheckoutUrl,
+        sessionId: existingPayment.stripeSessionId ?? null,
+        bookingReference: existingPayment.bookingReference ?? bookingReference,
+        payment: serializePayment(
+          existingPayment as unknown as Record<string, unknown>,
+        ),
+      });
+      return;
+    }
+    if (existingPayment?.status === 'pending') {
+      next(
+        httpError(
+          409,
+          'Payment for this appointment is already being processed',
+        ),
+      );
+      return;
+    }
+
+    let payment: Record<string, unknown> | null = null;
+
+    if (existingPayment) {
+      const updated = await PaymentModel.findOneAndUpdate(
+        {
+          _id: existingPayment._id,
+          status: { $in: ['failed', 'cancelled'] },
+        },
+        {
+          $set: {
+            status: 'pending',
+            patient: new mongoose.Types.ObjectId(req.user!.id),
+            amount,
+            currency: currencyUpper,
+            method: 'card',
+            bookingReference,
+          },
+          $unset: {
+            stripeSessionId: 1,
+            stripePaymentIntentId: 1,
+            stripeCheckoutUrl: 1,
+            transactionId: 1,
+            paidAt: 1,
+            failedAt: 1,
+            cancelledAt: 1,
+            lastStripeEventId: 1,
+          },
+        },
+        { returnDocument: 'after', runValidators: true },
+      ).lean();
+
+      if (!updated) {
+        next(
+          httpError(
+            409,
+            'Payment for this appointment is already in progress or completed',
+          ),
+        );
+        return;
+      }
+      payment = updated as unknown as Record<string, unknown>;
+    } else {
+      try {
+        const created = await PaymentModel.create({
+          appointment: new mongoose.Types.ObjectId(String(appointment._id)),
+          patient: new mongoose.Types.ObjectId(req.user!.id),
+          amount,
+          currency: currencyUpper,
+          method: 'card',
+          status: 'pending',
+          bookingReference,
+        } as unknown as Partial<Payment>);
+        payment = created.toObject() as unknown as Record<string, unknown>;
+      } catch (error) {
+        if (isDuplicateKeyError(error)) {
+          next(
+            httpError(409, 'Payment for this appointment already exists'),
+          );
+          return;
+        }
+        throw error;
+      }
+    }
+
+    const paymentId = String(payment._id);
+    const frontendBase = getFrontendBaseUrl();
+    const successUrl =
+      env.STRIPE_SUCCESS_URL ??
+      `${frontendBase}/payment/success?session_id={CHECKOUT_SESSION_ID}`;
+    const cancelUrl =
+      env.STRIPE_CANCEL_URL ?? `${frontendBase}/payment/cancel`;
+    const metadata = {
+      paymentId,
+      appointmentId: bookingReference,
+      bookingReference,
+      patientId: String(req.user!.id),
+      doctorId: String(appointment.doctor),
+      departmentId: String(appointment.department),
+    };
+
+    let session: Stripe.Checkout.Session;
+
+    try {
+      const stripe = getStripe();
+      session = await stripe.checkout.sessions.create({
+        mode: 'payment',
+        allowed_payment_method_types: ['card'],
+        customer_email: req.user!.email,
+        client_reference_id: bookingReference,
+        line_items: [
+          {
+            price_data: {
+              currency,
+              product_data: {
+                name: `WeCare Appointment ${bookingReference}`,
+                description: 'Doctor consultation payment',
+              },
+              unit_amount: Math.round(amount * 100),
+            },
+            quantity: 1,
+          },
+        ],
+        success_url: successUrl,
+        cancel_url: cancelUrl,
+        metadata,
+        payment_intent_data: {
+          metadata,
+        },
+      });
+    } catch (error) {
+      await PaymentModel.findByIdAndUpdate(paymentId, {
+        $set: { status: 'failed', failedAt: new Date() },
+      });
+      next(httpError(502, 'Unable to create Stripe checkout session'));
+      return;
+    }
+
+    if (!session.url) {
+      await PaymentModel.findByIdAndUpdate(paymentId, {
+        $set: { status: 'failed', failedAt: new Date() },
+      });
+      next(
+        httpError(502, 'Stripe checkout session did not return a URL'),
+      );
+      return;
+    }
+
+    const paymentIntentId =
+      typeof session.payment_intent === 'string'
+        ? session.payment_intent
+        : session.payment_intent?.id ?? null;
+
+    const paymentUpdates: Record<string, unknown> = {
+      status: 'pending',
+      stripeSessionId: session.id,
+      stripeCheckoutUrl: session.url,
+      transactionId: session.id,
+      amount:
+        typeof session.amount_total === 'number'
+          ? session.amount_total / 100
+          : amount,
+      currency:
+        typeof session.currency === 'string'
+          ? session.currency.toUpperCase()
+          : currencyUpper,
+      bookingReference:
+        typeof session.client_reference_id === 'string' &&
+        session.client_reference_id.length > 0
+          ? session.client_reference_id
+          : bookingReference,
+      method: 'card',
+    };
+    if (paymentIntentId) {
+      paymentUpdates.stripePaymentIntentId = paymentIntentId;
+    }
+
+    const updatedPayment = await PaymentModel.findByIdAndUpdate(
+      paymentId,
+      {
+        $set: paymentUpdates,
+        $unset: { paidAt: 1, failedAt: 1, cancelledAt: 1 },
+      },
+      { returnDocument: 'after', runValidators: true },
+    ).lean();
+
+    if (!updatedPayment) {
+      next(httpError(500, 'Failed to update payment record'));
+      return;
+    }
+
+    res.status(201).json({
+      success: true,
+      message: 'Checkout session created successfully',
+      checkoutUrl: session.url,
+      url: session.url,
+      sessionId: session.id,
+      bookingReference: paymentUpdates.bookingReference,
+      payment: serializePayment(
+        updatedPayment as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+function getStripeObjectMetadata(object: unknown) {
+  const record = object as Record<string, unknown> | null;
+  const metadata = record?.metadata as
+    | Record<string, unknown>
+    | undefined;
+  return {
+    paymentId:
+      typeof metadata?.paymentId === 'string'
+        ? metadata.paymentId
+        : undefined,
+    appointmentId:
+      typeof metadata?.appointmentId === 'string'
+        ? metadata.appointmentId
+        : undefined,
+    bookingReference:
+      typeof metadata?.bookingReference === 'string'
+        ? metadata.bookingReference
+        : undefined,
+  };
+}
+
+type StripePaymentDoc = Record<string, unknown> & {
+  _id: mongoose.Types.ObjectId;
+};
+
+async function findPaymentForStripeObject(
+  object: unknown,
+  sessionId?: string | null,
+  paymentIntentId?: string | null,
+): Promise<StripePaymentDoc | null> {
+  const metadata = getStripeObjectMetadata(object);
+
+  if (metadata.paymentId && mongoose.isValidObjectId(metadata.paymentId)) {
+    const payment = await PaymentModel.findById(metadata.paymentId).lean();
+    if (payment) return payment as unknown as StripePaymentDoc;
+  }
+
+  if (sessionId) {
+    const payment = await PaymentModel.findOne({
+      stripeSessionId: sessionId,
+    }).lean();
+    if (payment) return payment as unknown as StripePaymentDoc;
+  }
+
+  if (paymentIntentId) {
+    const payment = await PaymentModel.findOne({
+      stripePaymentIntentId: paymentIntentId,
+    }).lean();
+    if (payment) return payment as unknown as StripePaymentDoc;
+  }
+
+  if (
+    metadata.appointmentId &&
+    mongoose.isValidObjectId(metadata.appointmentId)
+  ) {
+    const payment = await PaymentModel.findOne({
+      appointment: metadata.appointmentId,
+    }).lean();
+    if (payment) return payment as unknown as StripePaymentDoc;
+  }
+
+  return null;
+}
+
+type StripeWebhookOutcome =
+  | 'processed'
+  | 'duplicate'
+  | 'not_found'
+  | 'ignored';
+
+async function markPaymentPaidFromStripe(
+  stripeObject: Stripe.Checkout.Session | Stripe.PaymentIntent,
+  event: Stripe.Event,
+): Promise<StripeWebhookOutcome> {
+  const objectType = String(
+    (stripeObject as unknown as { object?: unknown }).object ?? '',
+  );
+  let sessionId: string | null = null;
+  let paymentIntentId: string | null = null;
+  let amount: number | null = null;
+  let currency: string | null = null;
+  let bookingReference: string | null = null;
+
+  if (objectType === 'checkout.session') {
+    const session = stripeObject as Stripe.Checkout.Session;
+    sessionId = session.id;
+    paymentIntentId =
+      typeof session.payment_intent === 'string'
+        ? session.payment_intent
+        : session.payment_intent?.id ?? null;
+    amount =
+      typeof session.amount_total === 'number'
+        ? session.amount_total / 100
+        : null;
+    currency =
+      typeof session.currency === 'string'
+        ? session.currency.toUpperCase()
+        : null;
+    bookingReference =
+      typeof session.client_reference_id === 'string'
+        ? session.client_reference_id
+        : null;
+  } else if (objectType === 'payment_intent') {
+    const intent = stripeObject as Stripe.PaymentIntent;
+    paymentIntentId = intent.id;
+    if (
+      typeof intent.amount_received === 'number' &&
+      intent.amount_received > 0
+    ) {
+      amount = intent.amount_received / 100;
+    } else if (typeof intent.amount === 'number') {
+      amount = intent.amount / 100;
+    }
+    currency =
+      typeof intent.currency === 'string'
+        ? intent.currency.toUpperCase()
+        : null;
+  }
+
+  const metadata = getStripeObjectMetadata(stripeObject);
+  bookingReference =
+    bookingReference ??
+    metadata.bookingReference ??
+    metadata.appointmentId ??
+    null;
+
+  const payment = await findPaymentForStripeObject(
+    stripeObject,
+    sessionId,
+    paymentIntentId,
+  );
+  if (!payment) {
+    return 'not_found';
+  }
+
+  if (payment.lastStripeEventId === event.id || payment.status === 'paid') {
+    return 'duplicate';
+  }
+
+  const updates: Record<string, unknown> = {
+    status: 'paid',
+    method: 'card',
+    paidAt: new Date(
+      (typeof event.created === 'number'
+        ? event.created
+        : Math.floor(Date.now() / 1000)) * 1000,
+    ),
+    lastStripeEventId: event.id,
+  };
+
+  const transactionId =
+    paymentIntentId ??
+    sessionId ??
+    (typeof payment.transactionId === 'string'
+      ? payment.transactionId
+      : null);
+  if (transactionId) {
+    updates.transactionId = transactionId;
+  }
+  if (sessionId) {
+    updates.stripeSessionId = sessionId;
+  }
+  if (paymentIntentId) {
+    updates.stripePaymentIntentId = paymentIntentId;
+  }
+  if (amount !== null) {
+    updates.amount = Math.round(amount * 100) / 100;
+  }
+  if (currency) {
+    updates.currency = currency;
+  }
+  if (bookingReference) {
+    updates.bookingReference = bookingReference;
+  }
+
+  const updated = await PaymentModel.findOneAndUpdate(
+    { _id: payment._id, status: { $ne: 'paid' } },
+    {
+      $set: updates,
+      $unset: { failedAt: 1, cancelledAt: 1 },
+    },
+    { returnDocument: 'after', runValidators: true },
+  ).lean();
+
+  return updated ? 'processed' : 'duplicate';
+}
+
+async function markPaymentFailedOrCancelled(
+  stripeObject: Stripe.Checkout.Session | Stripe.PaymentIntent,
+  event: Stripe.Event,
+  target: 'failed' | 'cancelled',
+): Promise<StripeWebhookOutcome> {
+  const objectType = String(
+    (stripeObject as unknown as { object?: unknown }).object ?? '',
+  );
+  let sessionId: string | null = null;
+  let paymentIntentId: string | null = null;
+
+  if (objectType === 'checkout.session') {
+    const session = stripeObject as Stripe.Checkout.Session;
+    sessionId = session.id;
+    paymentIntentId =
+      typeof session.payment_intent === 'string'
+        ? session.payment_intent
+        : session.payment_intent?.id ?? null;
+  } else if (objectType === 'payment_intent') {
+    paymentIntentId = (stripeObject as Stripe.PaymentIntent).id;
+  }
+
+  const payment = await findPaymentForStripeObject(
+    stripeObject,
+    sessionId,
+    paymentIntentId,
+  );
+  if (!payment) {
+    return 'not_found';
+  }
+
+  if (
+    payment.lastStripeEventId === event.id ||
+    ['paid', 'refunded'].includes(String(payment.status))
+  ) {
+    return 'duplicate';
+  }
+
+  const timestamp = new Date(
+    (typeof event.created === 'number'
+      ? event.created
+      : Math.floor(Date.now() / 1000)) * 1000,
+  );
+  const allowedStatuses: Array<'pending' | 'failed'> =
+    target === 'failed' ? ['pending'] : ['pending', 'failed'];
+  const updates: Record<string, unknown> = {
+    status: target,
+    lastStripeEventId: event.id,
+    ...(target === 'failed'
+      ? { failedAt: timestamp }
+      : { cancelledAt: timestamp }),
+  };
+
+  if (sessionId) {
+    updates.stripeSessionId = sessionId;
+  }
+  if (paymentIntentId) {
+    updates.stripePaymentIntentId = paymentIntentId;
+  }
+  if (
+    !payment.transactionId &&
+    (paymentIntentId || sessionId)
+  ) {
+    updates.transactionId = paymentIntentId ?? sessionId;
+  }
+
+  const updated = await PaymentModel.findOneAndUpdate(
+    {
+      _id: payment._id,
+      status: { $in: allowedStatuses },
+    } as mongoose.QueryFilter<Payment>,
+    { $set: updates },
+    { returnDocument: 'after', runValidators: true },
+  ).lean();
+
+  return updated ? 'processed' : 'duplicate';
+}
+
+async function handleStripeWebhook(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    if (!env.STRIPE_WEBHOOK_SECRET) {
+      next(httpError(503, 'Stripe webhook is not configured'));
+      return;
+    }
+
+    const signatureHeader = req.headers['stripe-signature'];
+    const signature = Array.isArray(signatureHeader)
+      ? signatureHeader[0]
+      : signatureHeader;
+    if (!signature || typeof signature !== 'string') {
+      next(httpError(400, 'Missing Stripe signature'));
+      return;
+    }
+
+    const payload = req.body;
+    if (!Buffer.isBuffer(payload)) {
+      next(httpError(400, 'Invalid Stripe webhook payload'));
+      return;
+    }
+
+    let event: Stripe.Event;
+    try {
+      event = getStripe().webhooks.constructEvent(
+        payload,
+        signature,
+        env.STRIPE_WEBHOOK_SECRET,
+      );
+    } catch {
+      next(httpError(400, 'Invalid Stripe webhook signature'));
+      return;
+    }
+
+    let outcome: StripeWebhookOutcome = 'ignored';
+
+    switch (event.type) {
+      case 'checkout.session.completed': {
+        const session = event.data.object as Stripe.Checkout.Session;
+        if (
+          session.payment_status === undefined ||
+          session.payment_status === 'paid' ||
+          session.payment_status === 'no_payment_required'
+        ) {
+          outcome = await markPaymentPaidFromStripe(session, event);
+        }
+        break;
+      }
+      case 'checkout.session.async_payment_succeeded': {
+        outcome = await markPaymentPaidFromStripe(
+          event.data.object as Stripe.Checkout.Session,
+          event,
+        );
+        break;
+      }
+      case 'payment_intent.succeeded': {
+        outcome = await markPaymentPaidFromStripe(
+          event.data.object as Stripe.PaymentIntent,
+          event,
+        );
+        break;
+      }
+      case 'checkout.session.async_payment_failed':
+      case 'payment_intent.payment_failed': {
+        outcome = await markPaymentFailedOrCancelled(
+          event.data.object as
+            | Stripe.Checkout.Session
+            | Stripe.PaymentIntent,
+          event,
+          'failed',
+        );
+        break;
+      }
+      case 'checkout.session.expired':
+      case 'payment_intent.canceled': {
+        outcome = await markPaymentFailedOrCancelled(
+          event.data.object as
+            | Stripe.Checkout.Session
+            | Stripe.PaymentIntent,
+          event,
+          'cancelled',
+        );
+        break;
+      }
+      default:
+        outcome = 'ignored';
+        break;
+    }
+
+    res.status(200).json({
+      received: true,
+      eventId: event.id,
+      type: event.type,
+      processed: outcome === 'processed',
+      duplicate: outcome === 'duplicate',
+      status: outcome,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const paymentsRouter = express.Router();
+
+paymentsRouter.use(requireAuth);
+paymentsRouter.post(
+  '/checkout-session',
+  requireRole('patient'),
+  validate({ body: paymentCheckoutSchema }),
+  createCheckoutSession,
+);
+paymentsRouter.post(
+  '/create-checkout-session',
+  requireRole('patient'),
+  validate({ body: paymentCheckoutSchema }),
+  createCheckoutSession,
+);
+paymentsRouter.post(
+  '/checkout',
+  requireRole('patient'),
+  validate({ body: paymentCheckoutSchema }),
+  createCheckoutSession,
+);
+paymentsRouter.post(
+  '/initiate',
+  requireRole('patient'),
+  validate({ body: paymentCheckoutSchema }),
+  createCheckoutSession,
+);
+
 const adminRouter = express.Router();
 
 adminRouter.use(requireAuth, requireRole('admin'));
@@ -7182,6 +8006,7 @@ apiRouter.use('/consultation-notes', consultationsRouter);
 apiRouter.use('/prescriptions', prescriptionsRouter);
 apiRouter.use('/patients', patientHistoryRouter);
 apiRouter.use('/analytics', analyticsRouter);
+apiRouter.use('/payments', paymentsRouter);
 
 function createApp(): Application {
   const app = express();
@@ -7219,6 +8044,20 @@ function createApp(): Application {
     Promise.resolve(getAuthRequestHandler()(req, res)).catch(next);
   });
 
+  const stripeWebhookPaths = [
+    '/api/payments/webhook',
+    '/api/payments/stripe/webhook',
+    '/api/webhooks/stripe',
+    '/api/v1/payments/webhook',
+  ];
+  for (const webhookPath of stripeWebhookPaths) {
+    app.post(
+      webhookPath,
+      express.raw({ type: 'application/json' }),
+      handleStripeWebhook,
+    );
+  }
+
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
 
@@ -7235,6 +8074,7 @@ function createApp(): Application {
   app.use('/api/patients', patientHistoryRouter);
   app.use('/api/analytics', analyticsRouter);
   app.use('/api/admin', adminRouter);
+  app.use('/api/payments', paymentsRouter);
   app.use('/api/v1', apiRouter);
 
   app.use(notFound);
