@@ -231,6 +231,10 @@ const doctorSchema = new Schema(
       trim: true,
       maxlength: 1000,
     },
+    medicalConditions: {
+      type: [String],
+      default: [],
+    },
     isAvailable: {
       type: Boolean,
       default: true,
@@ -252,6 +256,10 @@ doctorSchema.index({ department: 1, isAvailable: 1 });
 doctorSchema.index({ specialization: 1 });
 doctorSchema.index({ location: 1 });
 doctorSchema.index({ verificationStatus: 1, isFeatured: 1 });
+doctorSchema.index({ department: 1, specialization: 1, consultationFee: 1 });
+doctorSchema.index({ specialization: 1, location: 1, consultationFee: 1 });
+doctorSchema.index({ medicalConditions: 1 });
+doctorSchema.index({ consultationFee: 1 });
 
 type Doctor = InferSchemaType<typeof doctorSchema>;
 const DoctorModel = model<Doctor>('Doctor', doctorSchema);
@@ -1887,6 +1895,17 @@ const objectIdSchema = z
   .trim()
   .refine((value) => mongoose.isValidObjectId(value), 'Invalid id');
 
+const conditionListSchema = z.preprocess(
+  (value) =>
+    typeof value === 'string'
+      ? value
+          .split(',')
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : value,
+  z.array(z.string().trim().min(1).max(100)).max(50),
+);
+
 const doctorProfileFields = {
   department: objectIdSchema.optional(),
   specialization: z.string().trim().min(2).max(100).optional(),
@@ -1897,6 +1916,8 @@ const doctorProfileFields = {
   consultationFee: z.number().min(0).optional(),
   location: z.string().trim().max(200).nullable().optional(),
   bio: z.string().trim().max(1000).nullable().optional(),
+  medicalConditions: conditionListSchema.optional(),
+  conditions: conditionListSchema.optional(),
   isAvailable: z.boolean().optional(),
 };
 
@@ -2008,6 +2029,39 @@ function parseLimitQuery(
   return limit;
 }
 
+function parsePageQuery(value: unknown): number {
+  if (value === undefined) {
+    return 1;
+  }
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw httpError(400, 'Invalid page');
+  }
+
+  const page = Number(value);
+  if (!Number.isInteger(page) || page < 1) {
+    throw httpError(400, 'page must be a positive integer');
+  }
+  return page;
+}
+
+function parseNonNegativeNumberQuery(
+  value: unknown,
+  name: string,
+): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw httpError(400, `Invalid ${name}`);
+  }
+
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw httpError(400, `${name} must be a non-negative number`);
+  }
+  return parsed;
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -2077,6 +2131,12 @@ function serializeDoctor(doctor: Record<string, unknown>) {
     consultationFee: doctor.consultationFee ?? 0,
     location: doctor.location ?? null,
     bio: doctor.bio ?? null,
+    medicalConditions: Array.isArray(doctor.medicalConditions)
+      ? doctor.medicalConditions
+      : [],
+    conditions: Array.isArray(doctor.medicalConditions)
+      ? doctor.medicalConditions
+      : [],
     isAvailable: doctor.isAvailable ?? true,
     verificationStatus,
     isVerified: verificationStatus === 'verified',
@@ -2137,6 +2197,13 @@ async function buildDoctorProfileUpdates(
   }
   if (body.bio !== undefined) {
     updates.bio = body.bio;
+  }
+  const medicalConditions =
+    body.medicalConditions !== undefined
+      ? body.medicalConditions
+      : body.conditions;
+  if (medicalConditions !== undefined) {
+    updates.medicalConditions = medicalConditions;
   }
   if (body.isAvailable !== undefined) {
     updates.isAvailable = body.isAvailable;
@@ -2201,6 +2268,9 @@ async function createDoctorProfileForUser(
   if (updates.bio !== undefined) {
     payload.bio = updates.bio;
   }
+  if (updates.medicalConditions !== undefined) {
+    payload.medicalConditions = updates.medicalConditions;
+  }
 
   const doctor = await DoctorModel.create(
     payload as unknown as Partial<Doctor>,
@@ -2257,6 +2327,25 @@ async function updateDoctorProfileRecord(
   return doctor;
 }
 
+const DOCTOR_SORT_FIELDS: Record<string, string> = {
+  consultationfee: 'consultationFee',
+  consultation_fee: 'consultationFee',
+  fee: 'consultationFee',
+  experienceyears: 'experienceYears',
+  experience_years: 'experienceYears',
+  experience: 'experienceYears',
+  createdat: 'createdAt',
+  created_at: 'createdAt',
+  updatedat: 'updatedAt',
+  updated_at: 'updatedAt',
+  isfeatured: 'isFeatured',
+  is_featured: 'isFeatured',
+  verificationstatus: 'verificationStatus',
+  verification_status: 'verificationStatus',
+  specialization: 'specialization',
+  specialty: 'specialization',
+};
+
 async function listDoctors(
   req: Request,
   res: Response,
@@ -2265,23 +2354,53 @@ async function listDoctors(
   try {
     const filter: mongoose.QueryFilter<Doctor> = {};
 
-    const department = getQueryString(
-      req.query.department ?? req.query.departmentId,
-    );
-    if (department !== undefined) {
-      if (!mongoose.isValidObjectId(department)) {
+    const departmentId = getQueryString(req.query.departmentId);
+    if (departmentId !== undefined) {
+      if (!mongoose.isValidObjectId(departmentId)) {
         next(httpError(400, 'Invalid department id'));
         return;
       }
-      filter.department = new mongoose.Types.ObjectId(department);
+      filter.department = new mongoose.Types.ObjectId(departmentId);
+    } else {
+      const department = getQueryString(
+        req.query.department ?? req.query.departmentName,
+      );
+      if (department) {
+        if (mongoose.isValidObjectId(department)) {
+          filter.department = new mongoose.Types.ObjectId(department);
+        } else {
+          const matchingDepartments = await DepartmentModel.find({
+            name: { $regex: escapeRegExp(department), $options: 'i' },
+          })
+            .select('_id')
+            .lean();
+          filter.department = {
+            $in: matchingDepartments.map((item) => item._id),
+          };
+        }
+      }
     }
 
     const specialty = getQueryString(
-      req.query.specialty ?? req.query.specialization,
+      req.query.specialty ??
+        req.query.specialization ??
+        req.query.speciality,
     );
     if (specialty) {
       filter.specialization = {
         $regex: escapeRegExp(specialty),
+        $options: 'i',
+      };
+    }
+
+    const condition = getQueryString(
+      req.query.condition ??
+        req.query.medicalCondition ??
+        req.query.medicalConditions,
+    );
+    if (condition) {
+      filter.medicalConditions = {
+        $regex: escapeRegExp(condition),
         $options: 'i',
       };
     }
@@ -2294,7 +2413,7 @@ async function listDoctors(
       };
     }
 
-    const search = getQueryString(req.query.search);
+    const search = getQueryString(req.query.search ?? req.query.q);
     if (search) {
       const pattern = {
         $regex: escapeRegExp(search),
@@ -2304,7 +2423,27 @@ async function listDoctors(
         { specialization: pattern },
         { location: pattern },
         { bio: pattern },
+        { medicalConditions: pattern },
       ];
+    }
+
+    const minFee = parseNonNegativeNumberQuery(
+      req.query.minFee ?? req.query.minConsultationFee,
+      'minFee',
+    );
+    const maxFee = parseNonNegativeNumberQuery(
+      req.query.maxFee ?? req.query.maxConsultationFee,
+      'maxFee',
+    );
+    if (minFee !== undefined && maxFee !== undefined && minFee > maxFee) {
+      next(httpError(400, 'minFee cannot be greater than maxFee'));
+      return;
+    }
+    if (minFee !== undefined || maxFee !== undefined) {
+      filter.consultationFee = {
+        ...(minFee !== undefined ? { $gte: minFee } : {}),
+        ...(maxFee !== undefined ? { $lte: maxFee } : {}),
+      };
     }
 
     const verified = parseBooleanQuery(req.query.verified, 'verified');
@@ -2330,18 +2469,79 @@ async function listDoctors(
       filter.isAvailable = available;
     }
 
-    const limit = parseLimitQuery(req.query.limit, 100);
+    let sort: Record<string, 1 | -1> = { isFeatured: -1, createdAt: -1 };
+    const sortRaw = getQueryString(req.query.sortBy ?? req.query.sort);
+    if (sortRaw) {
+      let rawField = sortRaw;
+      let requestedOrder = getQueryString(
+        req.query.order ?? req.query.sortOrder,
+      )?.toLowerCase();
 
-    const doctors = await DoctorModel.find(filter)
-      .populate('user', 'name image')
-      .populate('department', 'name description')
-      .sort({ isFeatured: -1, createdAt: -1 })
-      .limit(limit)
-      .lean();
+      if (rawField.includes(':')) {
+        const [fieldPart, orderPart] = rawField.split(':');
+        rawField = fieldPart?.trim() ?? '';
+        requestedOrder =
+          requestedOrder ?? orderPart?.trim().toLowerCase();
+      } else if (rawField.startsWith('-')) {
+        rawField = rawField.slice(1).trim();
+        requestedOrder = requestedOrder ?? 'desc';
+      }
+
+      const sortField = DOCTOR_SORT_FIELDS[rawField.toLowerCase()];
+      if (!sortField) {
+        next(httpError(400, 'Invalid sort field'));
+        return;
+      }
+
+      let direction: 1 | -1;
+      if (requestedOrder === undefined || requestedOrder === 'asc') {
+        direction = 1;
+      } else if (requestedOrder === 'desc') {
+        direction = -1;
+      } else {
+        next(httpError(400, 'order must be asc or desc'));
+        return;
+      }
+
+      sort =
+        sortField === 'createdAt'
+          ? { createdAt: direction }
+          : { [sortField]: direction, createdAt: -1 };
+    }
+
+    const page = parsePageQuery(req.query.page);
+    const limit = parseLimitQuery(req.query.limit, 10);
+    const skip = (page - 1) * limit;
+
+    const [total, doctors] = await Promise.all([
+      DoctorModel.countDocuments(filter),
+      DoctorModel.find(filter)
+        .populate('user', 'name image')
+        .populate('department', 'name description')
+        .sort(sort)
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
+
+    const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
 
     res.status(200).json({
       success: true,
       count: doctors.length,
+      page,
+      limit,
+      total,
+      totalPages,
+      pagination: {
+        page,
+        limit,
+        skip,
+        total,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPreviousPage: page > 1 && totalPages > 0,
+      },
       doctors: doctors.map((doctor) =>
         serializeDoctor(doctor as unknown as Record<string, unknown>),
       ),
@@ -2905,6 +3105,7 @@ async function deleteDepartment(
 const doctorsRouter = express.Router();
 
 doctorsRouter.get('/', listDoctors);
+doctorsRouter.get('/search', listDoctors);
 doctorsRouter.get('/featured', listFeaturedDoctors);
 doctorsRouter.get(
   '/me',
@@ -3048,6 +3249,12 @@ function createApp(): Application {
 
   app.disable('x-powered-by');
 
+  app.use((_req, _res, next) => {
+    ensureInitialized()
+      .then(() => next())
+      .catch(next);
+  });
+
   const allowedOrigins =
     env.CORS_ORIGIN === '*'
       ? true
@@ -3110,10 +3317,14 @@ async function initialize(): Promise<void> {
   }
 }
 
-await initialize().catch((error) => {
-  console.error('Failed to start server:', error);
-  process.exit(1);
-});
+let initializationPromise: Promise<void> | undefined;
+
+function ensureInitialized(): Promise<void> {
+  if (!initializationPromise) {
+    initializationPromise = initialize();
+  }
+  return initializationPromise;
+}
 
 const app = createApp();
 
@@ -3159,7 +3370,12 @@ const isMainModule =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isMainModule) {
-  startServer();
+  ensureInitialized()
+    .then(() => startServer())
+    .catch((error) => {
+      console.error('Failed to start server:', error);
+      process.exit(1);
+    });
 }
 
 export default app;
