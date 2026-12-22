@@ -1,5 +1,7 @@
 # WeCare Server
 
+## Overview
+
 WeCare Server is the backend API for the WeCare healthcare platform. It provides authentication, role-based authorization, doctor/specialist profiles, department and specialty management, appointment slot scheduling, patient appointment booking, consultation records, digital prescriptions, analytics, Stripe payments, AI-assisted health guidance, support tickets, and saved specialists.
 
 The entire server implementation is intentionally kept in the root `index.ts` file so the project can be deployed to Vercel as a single Express serverless entrypoint.
@@ -324,7 +326,7 @@ vercel --prod
 
 The CLI prompts for values when adding secrets; never paste real credentials into source files or commit them. The project's `vercel.json` keeps the Node entrypoint/routing configuration explicit.
 
-Production environment variables currently configured as non-secret config values include `BETTER_AUTH_URL`, `CORS_ORIGIN`, `JWT_EXPIRES_IN`, `STRIPE_CURRENCY`, `STRIPE_SUCCESS_URL`, `STRIPE_CANCEL_URL`, and `OPENAI_MODEL`. Set the credential variables above in the Vercel dashboard or with the CLI before enabling database-backed, OAuth, upload, payment, or AI features.
+Production credentials such as `MONGODB_URI` and `BETTER_AUTH_SECRET` are stored as encrypted Vercel Secrets. Non-secret production configuration currently includes `BETTER_AUTH_URL`, `CORS_ORIGIN`, `JWT_EXPIRES_IN`, `STRIPE_CURRENCY`, `STRIPE_SUCCESS_URL`, `STRIPE_CANCEL_URL`, and `OPENAI_MODEL`. Set any remaining credential variables above in the Vercel dashboard or with the CLI before enabling Google OAuth, ImgBB uploads, Stripe payments/webhooks, or AI features.
 
 Useful production values:
 
