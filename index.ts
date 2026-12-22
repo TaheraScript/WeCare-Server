@@ -20,6 +20,7 @@ import createHttpError from 'http-errors';
 import type { Db, MongoClient } from 'mongodb';
 import mongoose, { model, Schema, type InferSchemaType } from 'mongoose';
 import multer from 'multer';
+import OpenAI from 'openai';
 import Stripe from 'stripe';
 import { z, ZodError, type ZodType } from 'zod';
 
@@ -107,6 +108,15 @@ const env = Object.freeze({
   STRIPE_API_HOST: process.env.STRIPE_API_HOST?.trim() || undefined,
   STRIPE_API_PORT: stripeApiPort,
   STRIPE_API_PROTOCOL: process.env.STRIPE_API_PROTOCOL?.trim() || undefined,
+  OPENAI_API_KEY:
+    process.env.OPENAI_API_KEY?.trim() ||
+    process.env.AI_API_KEY?.trim() ||
+    undefined,
+  OPENAI_MODEL:
+    process.env.OPENAI_MODEL?.trim() ||
+    process.env.AI_MODEL?.trim() ||
+    'gpt-4o-mini',
+  OPENAI_BASE_URL: process.env.OPENAI_BASE_URL?.trim() || undefined,
 });
 
 const IMGBB_UPLOAD_URL =
@@ -1267,15 +1277,18 @@ function errorHandler(
     return;
   }
 
+  const httpErr = isHttpError(err);
   const statusCode =
-    isHttpError(err) && err.status >= 400 && err.status < 600 ? err.status : 500;
+    httpErr && err.status >= 400 && err.status < 600 ? err.status : 500;
 
   const message =
-    statusCode >= 500
-      ? 'Internal server error'
-      : err instanceof Error
-        ? err.message
-        : 'Request failed';
+    httpErr && err.message
+      ? err.message
+      : statusCode >= 500
+        ? 'Internal server error'
+        : err instanceof Error
+          ? err.message
+          : 'Request failed';
 
   if (statusCode >= 500) {
     console.error(err);
@@ -8395,6 +8408,297 @@ paymentsRouter.post(
   createCheckoutSession,
 );
 
+const AI_MEDICAL_DISCLAIMER =
+  'This information is for general educational purposes only and is not a medical diagnosis, treatment plan, or emergency care. It is not a substitute for professional medical advice, diagnosis, or treatment. Always consult a qualified healthcare professional about your symptoms. If you think you may be experiencing a medical emergency, contact your local emergency services immediately.';
+
+const aiAssistantRequestSchema = z
+  .object({
+    message: z.string().trim().min(2).max(2000).optional(),
+    question: z.string().trim().min(2).max(2000).optional(),
+    query: z.string().trim().min(2).max(2000).optional(),
+    symptoms: z
+      .union([
+        z.string().trim().min(2).max(2000),
+        z.array(z.string().trim().min(1).max(500)).min(1).max(20),
+      ])
+      .optional(),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      Boolean(
+        data.message ?? data.question ?? data.query ?? data.symptoms,
+      ),
+    {
+      message:
+        'message, question, query, or symptoms is required',
+    },
+  );
+
+const AI_SYSTEM_PROMPT = [
+  'You are the WeCare AI Health Assistant.',
+  'Provide only general, preliminary health information based on the symptoms or health question provided by the user.',
+  'Do not provide a medical diagnosis, do not state a definitive disease as the cause, and do not prescribe medications, dosages, or emergency treatment.',
+  'Always encourage the user to consult a qualified healthcare professional for evaluation.',
+  'If symptoms suggest a possible emergency, set urgency to "emergency", list warning signs in redFlags, and advise contacting local emergency services immediately without giving emergency treatment instructions.',
+  'Recommend an appropriate medical department and/or specialist when suitable; use null when not applicable.',
+  'Respond with a single valid JSON object containing exactly these keys: summary (string), guidance (array of strings), recommendedDepartment (string or null), recommendedSpecialist (string or null), urgency ("emergency" | "urgent" | "routine" | "self_care"), redFlags (array of strings).',
+].join(' ');
+
+let openAIClient: OpenAI | undefined;
+
+function getOpenAIClient(): OpenAI {
+  if (!env.OPENAI_API_KEY) {
+    throw httpError(503, 'AI health assistant is not configured');
+  }
+
+  if (!openAIClient) {
+    openAIClient = new OpenAI({
+      apiKey: env.OPENAI_API_KEY,
+      ...(env.OPENAI_BASE_URL ? { baseURL: env.OPENAI_BASE_URL } : {}),
+      timeout: 20000,
+      maxRetries: 1,
+    });
+  }
+
+  return openAIClient;
+}
+
+function buildAssistantUserInput(body: Record<string, unknown>): string {
+  const parts: string[] = [];
+  const symptoms = body.symptoms;
+
+  if (symptoms !== undefined) {
+    const symptomText = Array.isArray(symptoms)
+      ? symptoms.map((item) => String(item)).join(', ')
+      : String(symptoms);
+    if (symptomText.trim().length > 0) {
+      parts.push(`Symptoms: ${symptomText.trim()}`);
+    }
+  }
+
+  const question = body.question ?? body.message ?? body.query;
+  if (typeof question === 'string' && question.trim().length > 0) {
+    parts.push(`Question: ${question.trim()}`);
+  }
+
+  return parts.join('\n');
+}
+
+function cleanAiString(value: unknown): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function parseAssistantContent(content: string) {
+  const cleaned = content
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    const candidate = JSON.parse(cleaned);
+    if (
+      candidate &&
+      typeof candidate === 'object' &&
+      !Array.isArray(candidate)
+    ) {
+      parsed = candidate as Record<string, unknown>;
+    }
+  } catch {
+    parsed = null;
+  }
+
+  const fallbackText = cleaned || content.trim();
+  const summary = parsed
+    ? cleanAiString(parsed.summary) ??
+      cleanAiString(parsed.reply) ??
+      ''
+    : fallbackText;
+
+  let guidance: string[] = [];
+  if (parsed) {
+    if (Array.isArray(parsed.guidance)) {
+      guidance = parsed.guidance
+        .map((item) => cleanAiString(item))
+        .filter((item): item is string => Boolean(item));
+    } else {
+      const singleGuidance = cleanAiString(parsed.guidance);
+      if (singleGuidance) {
+        guidance = [singleGuidance];
+      }
+    }
+  }
+
+  const recommendedDepartment = parsed
+    ? cleanAiString(
+        parsed.recommendedDepartment ??
+          parsed.recommended_department ??
+          parsed.department,
+      )
+    : null;
+  const recommendedSpecialist = parsed
+    ? cleanAiString(
+        parsed.recommendedSpecialist ??
+          parsed.recommended_specialist ??
+          parsed.specialty ??
+          parsed.specialist,
+      )
+    : null;
+
+  const urgencyRaw = parsed
+    ? cleanAiString(parsed.urgency)?.toLowerCase()
+    : 'routine';
+  const urgency =
+    urgencyRaw &&
+    ['emergency', 'urgent', 'routine', 'self_care'].includes(urgencyRaw)
+      ? urgencyRaw
+      : 'routine';
+
+  let redFlags: string[] = [];
+  if (parsed) {
+    const rawRedFlags = parsed.redFlags ?? parsed.red_flags;
+    if (Array.isArray(rawRedFlags)) {
+      redFlags = rawRedFlags
+        .map((item) => cleanAiString(item))
+        .filter((item): item is string => Boolean(item));
+    } else {
+      const singleFlag = cleanAiString(rawRedFlags);
+      if (singleFlag) {
+        redFlags = [singleFlag];
+      }
+    }
+  }
+
+  const reply = summary || guidance[0] || fallbackText;
+  return {
+    reply,
+    summary: summary || reply,
+    guidance: guidance.length > 0 ? guidance : [reply],
+    recommendedDepartment,
+    recommendedSpecialist,
+    recommendedSpecialty: recommendedSpecialist,
+    urgency,
+    redFlags,
+  };
+}
+
+async function healthAssistant(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const userInput = buildAssistantUserInput(body);
+    const client = getOpenAIClient();
+
+    let content: string | null = null;
+
+    try {
+      const completion = await client.chat.completions.create({
+        model: env.OPENAI_MODEL,
+        temperature: 0.2,
+        max_tokens: 700,
+        messages: [
+          { role: 'system', content: AI_SYSTEM_PROMPT },
+          { role: 'user', content: userInput },
+        ],
+      });
+
+      const rawContent = (
+        completion.choices?.[0]?.message as
+          | { content?: unknown }
+          | undefined
+      )?.content;
+
+      if (typeof rawContent === 'string') {
+        content = rawContent;
+      } else if (Array.isArray(rawContent)) {
+        content = rawContent
+          .map((part) =>
+            part &&
+            typeof part === 'object' &&
+            'text' in part &&
+            typeof (part as { text?: unknown }).text === 'string'
+              ? (part as { text: string }).text
+              : '',
+          )
+          .join('');
+      }
+    } catch (error) {
+      const providerStatus =
+        typeof (error as { status?: unknown } | null)?.status === 'number'
+          ? ` (status ${(error as { status: number }).status})`
+          : '';
+      console.error(
+        `AI health assistant provider error${providerStatus}`,
+      );
+      next(
+        httpError(
+          502,
+          'AI health assistant is temporarily unavailable. Please try again later.',
+        ),
+      );
+      return;
+    }
+
+    if (typeof content !== 'string' || content.trim().length === 0) {
+      next(
+        httpError(502, 'AI health assistant returned an empty response'),
+      );
+      return;
+    }
+
+    const parsed = parseAssistantContent(content);
+
+    res.status(200).json({
+      success: true,
+      reply: parsed.reply,
+      answer: parsed.reply,
+      summary: parsed.summary,
+      guidance: parsed.guidance,
+      recommendedDepartment: parsed.recommendedDepartment,
+      recommendedSpecialist: parsed.recommendedSpecialist,
+      recommendedSpecialty: parsed.recommendedSpecialty,
+      urgency: parsed.urgency,
+      redFlags: parsed.redFlags,
+      disclaimer: AI_MEDICAL_DISCLAIMER,
+      medicalDisclaimer: AI_MEDICAL_DISCLAIMER,
+      isMedicalDiagnosis: false,
+      advisoryOnly: true,
+      provider: 'openai',
+      model: env.OPENAI_MODEL,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const aiRouter = express.Router();
+
+aiRouter.post(
+  '/health-assistant',
+  validate({ body: aiAssistantRequestSchema }),
+  healthAssistant,
+);
+aiRouter.post(
+  '/chat',
+  validate({ body: aiAssistantRequestSchema }),
+  healthAssistant,
+);
+aiRouter.post(
+  '/health-guidance',
+  validate({ body: aiAssistantRequestSchema }),
+  healthAssistant,
+);
+
 const adminRouter = express.Router();
 
 adminRouter.use(requireAuth, requireRole('admin'));
@@ -8546,6 +8850,7 @@ apiRouter.use('/prescriptions', prescriptionsRouter);
 apiRouter.use('/patients', patientHistoryRouter);
 apiRouter.use('/analytics', analyticsRouter);
 apiRouter.use('/payments', paymentsRouter);
+apiRouter.use('/ai', aiRouter);
 
 function createApp(): Application {
   const app = express();
@@ -8614,6 +8919,7 @@ function createApp(): Application {
   app.use('/api/analytics', analyticsRouter);
   app.use('/api/admin', adminRouter);
   app.use('/api/payments', paymentsRouter);
+  app.use('/api/ai', aiRouter);
   app.use('/api/v1', apiRouter);
 
   app.use(notFound);
