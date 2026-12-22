@@ -6613,14 +6613,32 @@ const PAYMENT_STATUS_OPTIONS = [
   'failed',
   'refunded',
   'cancelled',
-];
+] as const;
 const PAYMENT_METHOD_OPTIONS = [
   'card',
   'cash',
   'bank_transfer',
   'mobile_wallet',
   'other',
-];
+] as const;
+
+function isPaymentStatusOption(
+  value: unknown,
+): value is (typeof PAYMENT_STATUS_OPTIONS)[number] {
+  return (
+    typeof value === 'string' &&
+    (PAYMENT_STATUS_OPTIONS as readonly string[]).includes(value)
+  );
+}
+
+function isPaymentMethodOption(
+  value: unknown,
+): value is (typeof PAYMENT_METHOD_OPTIONS)[number] {
+  return (
+    typeof value === 'string' &&
+    (PAYMENT_METHOD_OPTIONS as readonly string[]).includes(value)
+  );
+}
 
 function parseAuditDateQuery(value: unknown, name: string): Date | undefined {
   if (value === undefined) {
@@ -6646,7 +6664,7 @@ async function getTransactionAudit(
 
     const status = getQueryString(req.query.status)?.toLowerCase();
     if (status !== undefined) {
-      if (!PAYMENT_STATUS_OPTIONS.includes(status)) {
+      if (!isPaymentStatusOption(status)) {
         next(httpError(400, 'Invalid payment status filter'));
         return;
       }
@@ -6655,7 +6673,7 @@ async function getTransactionAudit(
 
     const method = getQueryString(req.query.method)?.toLowerCase();
     if (method !== undefined) {
-      if (!PAYMENT_METHOD_OPTIONS.includes(method)) {
+      if (!isPaymentMethodOption(method)) {
         next(httpError(400, 'Invalid payment method filter'));
         return;
       }
@@ -6824,6 +6842,7 @@ async function getTransactionAudit(
       success: true,
       count: transactions.length,
       transactions,
+      payments: transactions,
     });
   } catch (error) {
     next(error);
@@ -7158,16 +7177,116 @@ function getFrontendBaseUrl(): string {
   return origin.replace(/\/+$/, '');
 }
 
+function isPaymentRecord(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !(value instanceof mongoose.Types.ObjectId) &&
+    !('_bsontype' in value)
+  );
+}
+
 function serializePayment(payment: Record<string, unknown>) {
+  const appointment = isPaymentRecord(payment.appointment)
+    ? payment.appointment
+    : null;
+  const patient = isPaymentRecord(payment.patient)
+    ? payment.patient
+    : null;
+  const slot =
+    appointment && isPaymentRecord(appointment.slot)
+      ? appointment.slot
+      : null;
+  const department =
+    appointment && isPaymentRecord(appointment.department)
+      ? appointment.department
+      : null;
+  const doctor =
+    appointment && isPaymentRecord(appointment.doctor)
+      ? appointment.doctor
+      : null;
+  const doctorUser =
+    doctor && isPaymentRecord(doctor.user) ? doctor.user : null;
+
+  const appointmentId = appointment
+    ? String(appointment._id)
+    : payment.appointment
+      ? String(payment.appointment)
+      : null;
+  const patientId = patient
+    ? String(patient._id)
+    : payment.patient
+      ? String(payment.patient)
+      : null;
+  const doctorId = doctor
+    ? String(doctor._id)
+    : appointment?.doctor
+      ? String(appointment.doctor)
+      : null;
+  const status = String(payment.status ?? 'pending');
+  const transactionReference =
+    payment.transactionId ??
+    payment.stripePaymentIntentId ??
+    payment.stripeSessionId ??
+    null;
+  const paymentTimestamp = payment.paidAt ?? payment.createdAt ?? null;
+
+  const appointmentDetails = appointment
+    ? {
+        id: appointmentId,
+        status: appointment.status ?? null,
+        date: slot?.date ?? null,
+        startTime: slot?.startTime ?? null,
+        endTime: slot?.endTime ?? null,
+        consultationMode:
+          appointment.consultationMode ??
+          slot?.consultationMode ??
+          null,
+        consultationFee: appointment.consultationFee ?? null,
+        reason: appointment.reason ?? null,
+        doctor: doctor
+          ? {
+              id: doctorId,
+              name: doctorUser?.name ?? null,
+              specialization: doctor.specialization ?? null,
+              location: doctor.location ?? null,
+            }
+          : null,
+        department: department
+          ? {
+              id: String(department._id),
+              name: department.name ?? null,
+            }
+          : null,
+      }
+    : null;
+
+  const patientDetails = patient
+    ? {
+        id: patientId,
+        name: patient.name ?? null,
+        email: patient.email ?? null,
+        phone: patient.phone ?? null,
+      }
+    : null;
+
   return {
     id: String(payment._id),
-    appointment: payment.appointment ? String(payment.appointment) : null,
-    patient: payment.patient ? String(payment.patient) : null,
-    bookingReference: payment.bookingReference ?? null,
+    appointment: appointmentId,
+    appointmentId,
+    patient: patientId,
+    patientId,
+    doctorId:
+      doctorId ??
+      (appointmentDetails?.doctor as Record<string, unknown> | null)?.id ??
+      null,
+    bookingReference: payment.bookingReference ?? appointmentId,
     amount: payment.amount ?? 0,
     currency: payment.currency ?? 'USD',
     method: payment.method ?? null,
-    status: payment.status ?? 'pending',
+    status,
+    transactionReference,
     transactionId: payment.transactionId ?? null,
     sessionId: payment.stripeSessionId ?? null,
     stripeSessionId: payment.stripeSessionId ?? null,
@@ -7176,8 +7295,18 @@ function serializePayment(payment: Record<string, unknown>) {
     paidAt: payment.paidAt ?? null,
     failedAt: payment.failedAt ?? null,
     cancelledAt: payment.cancelledAt ?? null,
+    paymentTimestamp,
     createdAt: payment.createdAt ?? null,
     updatedAt: payment.updatedAt ?? null,
+    appointmentDetails,
+    appointmentDate: slot?.date ?? null,
+    startTime: slot?.startTime ?? null,
+    endTime: slot?.endTime ?? null,
+    consultationMode:
+      appointment?.consultationMode ?? slot?.consultationMode ?? null,
+    appointmentStatus: appointment?.status ?? null,
+    patientDetails,
+    receiptAvailable: status === 'paid',
   };
 }
 
@@ -7840,9 +7969,407 @@ async function handleStripeWebhook(
   }
 }
 
+function getPaymentPatientId(payment: Record<string, unknown>): string | null {
+  if (isPaymentRecord(payment.patient)) {
+    return String(payment.patient._id);
+  }
+  return payment.patient ? String(payment.patient) : null;
+}
+
+function getPaymentIdParam(req: Request): string | null {
+  const raw = req.params.id ?? req.params.paymentId;
+  return typeof raw === 'string' && mongoose.isValidObjectId(raw)
+    ? raw
+    : null;
+}
+
+async function findDetailedPayments(
+  filter: mongoose.QueryFilter<Payment>,
+  limit: number,
+) {
+  return PaymentModel.find(filter)
+    .populate('patient', 'name email phone')
+    .populate({
+      path: 'appointment',
+      select:
+        'patient doctor department slot status consultationMode consultationFee reason createdAt updatedAt',
+      populate: [
+        {
+          path: 'slot',
+          select:
+            'date startTime endTime consultationMode consultationFee status',
+        },
+        { path: 'department', select: 'name' },
+        {
+          path: 'doctor',
+          select: 'specialization location user',
+          populate: { path: 'user', select: 'name' },
+        },
+      ],
+    })
+    .sort({ createdAt: -1 })
+    .limit(limit)
+    .lean();
+}
+
+async function findDetailedPaymentById(id: string) {
+  return PaymentModel.findById(id)
+    .populate('patient', 'name email phone')
+    .populate({
+      path: 'appointment',
+      select:
+        'patient doctor department slot status consultationMode consultationFee reason createdAt updatedAt',
+      populate: [
+        {
+          path: 'slot',
+          select:
+            'date startTime endTime consultationMode consultationFee status',
+        },
+        { path: 'department', select: 'name' },
+        {
+          path: 'doctor',
+          select: 'specialization location user',
+          populate: { path: 'user', select: 'name' },
+        },
+      ],
+    })
+    .lean();
+}
+
+async function findDetailedPaymentByAppointment(appointmentId: string) {
+  return PaymentModel.findOne({ appointment: appointmentId })
+    .populate('patient', 'name email phone')
+    .populate({
+      path: 'appointment',
+      select:
+        'patient doctor department slot status consultationMode consultationFee reason createdAt updatedAt',
+      populate: [
+        {
+          path: 'slot',
+          select:
+            'date startTime endTime consultationMode consultationFee status',
+        },
+        { path: 'department', select: 'name' },
+        {
+          path: 'doctor',
+          select: 'specialization location user',
+          populate: { path: 'user', select: 'name' },
+        },
+      ],
+    })
+    .lean();
+}
+
+async function listPaymentHistory(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const user = req.user!;
+    if (user.role !== 'patient' && user.role !== 'admin') {
+      next(httpError(403, 'Insufficient permissions'));
+      return;
+    }
+
+    const filter: mongoose.QueryFilter<Payment> = {};
+    if (user.role === 'patient') {
+      filter.patient = new mongoose.Types.ObjectId(user.id);
+    }
+
+    const patientParam = getQueryString(
+      req.query.patient ?? req.query.patientId,
+    );
+    if (patientParam !== undefined) {
+      if (!mongoose.isValidObjectId(patientParam)) {
+        next(httpError(400, 'Invalid patient id'));
+        return;
+      }
+      if (user.role === 'patient' && patientParam !== user.id) {
+        next(httpError(403, 'You can only view your own payment history'));
+        return;
+      }
+      filter.patient = new mongoose.Types.ObjectId(patientParam);
+    }
+
+    const appointmentParam = getQueryString(
+      req.query.appointment ?? req.query.appointmentId,
+    );
+    if (appointmentParam !== undefined) {
+      if (!mongoose.isValidObjectId(appointmentParam)) {
+        next(httpError(400, 'Invalid appointment id'));
+        return;
+      }
+      filter.appointment = new mongoose.Types.ObjectId(appointmentParam);
+    }
+
+    const status = getQueryString(req.query.status)?.toLowerCase();
+    if (status !== undefined) {
+      if (!isPaymentStatusOption(status)) {
+        next(httpError(400, 'Invalid payment status filter'));
+        return;
+      }
+      filter.status = status;
+    }
+
+    const method = getQueryString(req.query.method)?.toLowerCase();
+    if (method !== undefined) {
+      if (!isPaymentMethodOption(method)) {
+        next(httpError(400, 'Invalid payment method filter'));
+        return;
+      }
+      filter.method = method;
+    }
+
+    const transactionId = getQueryString(
+      req.query.transactionId ?? req.query.transactionReference,
+    );
+    if (transactionId !== undefined) {
+      filter.transactionId = transactionId;
+    }
+
+    const from = parseAuditDateQuery(
+      req.query.from ?? req.query.startDate,
+      'from date',
+    );
+    const to = parseAuditDateQuery(
+      req.query.to ?? req.query.endDate,
+      'to date',
+    );
+    if (from && to && from.getTime() > to.getTime()) {
+      next(httpError(400, 'from date cannot be after to date'));
+      return;
+    }
+    if (from || to) {
+      filter.createdAt = {
+        ...(from ? { $gte: from } : {}),
+        ...(to ? { $lte: to } : {}),
+      };
+    }
+
+    const limit = parseLimitQuery(req.query.limit, 100, 200);
+    const payments = await findDetailedPayments(filter, limit);
+    const serialized = payments.map((payment) =>
+      serializePayment(payment as unknown as Record<string, unknown>),
+    );
+
+    res.status(200).json({
+      success: true,
+      count: serialized.length,
+      payments: serialized,
+      paymentHistory: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function loadPayment(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const paymentId = getPaymentIdParam(req);
+    if (!paymentId) {
+      next(httpError(400, 'Invalid payment id'));
+      return;
+    }
+
+    const payment = await findDetailedPaymentById(paymentId);
+    if (!payment) {
+      next(httpError(404, 'Payment not found'));
+      return;
+    }
+
+    res.locals.payment = payment;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+function requirePaymentAccess(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (!req.user) {
+    next(httpError(401, 'Authentication required'));
+    return;
+  }
+
+  const payment = res.locals.payment as
+    | Record<string, unknown>
+    | undefined;
+  if (!payment) {
+    next(httpError(404, 'Payment not found'));
+    return;
+  }
+
+  if (req.user.role === 'admin') {
+    next();
+    return;
+  }
+
+  if (req.user.role === 'patient') {
+    if (getPaymentPatientId(payment) !== req.user.id) {
+      next(
+        httpError(403, 'You do not have permission to access this payment'),
+      );
+      return;
+    }
+    next();
+    return;
+  }
+
+  next(httpError(403, 'Insufficient permissions'));
+}
+
+function getPaymentById(_req: Request, res: Response): void {
+  const payment = res.locals.payment as Record<string, unknown>;
+  res.status(200).json({
+    success: true,
+    payment: serializePayment(payment),
+  });
+}
+
+async function getPaymentByAppointment(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const user = req.user!;
+    if (user.role !== 'patient' && user.role !== 'admin') {
+      next(httpError(403, 'Insufficient permissions'));
+      return;
+    }
+
+    const appointmentId = req.params.appointmentId;
+    if (
+      typeof appointmentId !== 'string' ||
+      !mongoose.isValidObjectId(appointmentId)
+    ) {
+      next(httpError(400, 'Invalid appointment id'));
+      return;
+    }
+
+    const payment = await findDetailedPaymentByAppointment(appointmentId);
+    if (!payment) {
+      next(httpError(404, 'Payment not found'));
+      return;
+    }
+
+    const paymentRecord = payment as unknown as Record<string, unknown>;
+    if (
+      user.role === 'patient' &&
+      getPaymentPatientId(paymentRecord) !== user.id
+    ) {
+      next(
+        httpError(403, 'You do not have permission to access this payment'),
+      );
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      payment: serializePayment(paymentRecord),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+function getPaymentReceipt(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  try {
+    const payment = res.locals.payment as Record<string, unknown>;
+    const serialized = serializePayment(payment);
+
+    if (serialized.status !== 'paid') {
+      next(
+        httpError(
+          409,
+          'Receipt is only available for successful payments',
+        ),
+      );
+      return;
+    }
+
+    const appointmentDetails = serialized.appointmentDetails as
+      | Record<string, unknown>
+      | null;
+    const doctor = appointmentDetails?.doctor ?? null;
+    const department = appointmentDetails?.department ?? null;
+
+    const receipt = {
+      receiptNumber: `WC-RCPT-${String(serialized.id).slice(-8).toUpperCase()}`,
+      paymentId: serialized.id,
+      appointmentId: serialized.appointmentId,
+      bookingReference: serialized.bookingReference,
+      transactionReference: serialized.transactionReference,
+      transactionId: serialized.transactionId,
+      stripeSessionId: serialized.stripeSessionId,
+      stripePaymentIntentId: serialized.stripePaymentIntentId,
+      amount: serialized.amount,
+      currency: serialized.currency,
+      method: serialized.method,
+      status: serialized.status,
+      paidAt: serialized.paidAt,
+      paymentTimestamp: serialized.paymentTimestamp,
+      patientId: serialized.patientId,
+      patient: serialized.patientDetails,
+      doctorId: serialized.doctorId,
+      doctor,
+      department,
+      appointment: appointmentDetails,
+      appointmentDate: serialized.appointmentDate,
+      startTime: serialized.startTime,
+      endTime: serialized.endTime,
+      consultationMode: serialized.consultationMode,
+      issuedAt: new Date().toISOString(),
+    };
+
+    res.status(200).json({
+      success: true,
+      message: 'Receipt retrieved successfully',
+      receipt,
+      payment: serialized,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
 const paymentsRouter = express.Router();
 
 paymentsRouter.use(requireAuth);
+paymentsRouter.get('/', listPaymentHistory);
+paymentsRouter.get('/history', listPaymentHistory);
+paymentsRouter.get('/me', listPaymentHistory);
+paymentsRouter.get(
+  '/appointment/:appointmentId',
+  requireRole('patient', 'admin'),
+  getPaymentByAppointment,
+);
+paymentsRouter.get(
+  '/:id/receipt',
+  requireRole('patient', 'admin'),
+  loadPayment,
+  requirePaymentAccess,
+  getPaymentReceipt,
+);
+paymentsRouter.get(
+  '/:id',
+  requireRole('patient', 'admin'),
+  loadPayment,
+  requirePaymentAccess,
+  getPaymentById,
+);
 paymentsRouter.post(
   '/checkout-session',
   requireRole('patient'),
@@ -7975,6 +8502,18 @@ adminRouter.get('/analytics/global', getGlobalAnalytics);
 adminRouter.get('/transactions', getTransactionAudit);
 adminRouter.get('/transactions/audit', getTransactionAudit);
 adminRouter.get('/payments', getTransactionAudit);
+adminRouter.get(
+  '/payments/:paymentId/receipt',
+  loadPayment,
+  requirePaymentAccess,
+  getPaymentReceipt,
+);
+adminRouter.get(
+  '/payments/:paymentId',
+  loadPayment,
+  requirePaymentAccess,
+  getPaymentById,
+);
 adminRouter.use((req, res) => {
   res.status(200).json({
     success: true,
