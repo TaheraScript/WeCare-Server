@@ -365,6 +365,11 @@ const appointmentSchema = new Schema(
       min: 0,
       default: 0,
     },
+    rating: {
+      type: Number,
+      min: 1,
+      max: 5,
+    },
     status: {
       type: String,
       enum: ['pending', 'confirmed', 'in_progress', 'completed', 'cancelled'],
@@ -5350,6 +5355,235 @@ const patientHistoryRouter = express.Router();
 patientHistoryRouter.use(requireAuth);
 patientHistoryRouter.get('/:patientId/history', getPatientHistory);
 
+async function getOperatorAnalytics(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctor = await getSessionDoctorProfile(req);
+    const doctorId = new mongoose.Types.ObjectId(String(doctor._id));
+
+    const [revenueStats, monthlyAppointmentVolume, ratingsByDoctor] =
+      await Promise.all([
+        PaymentModel.aggregate([
+          {
+            $match: {
+              status: 'paid',
+            },
+          },
+          {
+            $lookup: {
+              from: 'appointments',
+              localField: 'appointment',
+              foreignField: '_id',
+              as: 'appointmentData',
+            },
+          },
+          {
+            $unwind: '$appointmentData',
+          },
+          {
+            $match: {
+              'appointmentData.doctor': doctorId,
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              totalRevenue: { $sum: '$amount' },
+              paidTransactions: { $sum: 1 },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              totalRevenue: { $round: ['$totalRevenue', 2] },
+              paidTransactions: 1,
+            },
+          },
+        ]),
+        AppointmentModel.aggregate([
+          {
+            $match: {
+              doctor: doctorId,
+            },
+          },
+          {
+            $lookup: {
+              from: 'appointment_slots',
+              localField: 'slot',
+              foreignField: '_id',
+              as: 'slotInfo',
+            },
+          },
+          {
+            $unwind: {
+              path: '$slotInfo',
+              preserveNullAndEmptyArrays: true,
+            },
+          },
+          {
+            $addFields: {
+              effectiveDate: {
+                $ifNull: ['$slotInfo.date', '$createdAt'],
+              },
+            },
+          },
+          {
+            $group: {
+              _id: {
+                year: { $year: '$effectiveDate' },
+                month: { $month: '$effectiveDate' },
+              },
+              totalAppointments: { $sum: 1 },
+              pending: {
+                $sum: {
+                  $cond: [{ $eq: ['$status', 'pending'] }, 1, 0],
+                },
+              },
+              confirmed: {
+                $sum: {
+                  $cond: [{ $eq: ['$status', 'confirmed'] }, 1, 0],
+                },
+              },
+              inProgress: {
+                $sum: {
+                  $cond: [{ $eq: ['$status', 'in_progress'] }, 1, 0],
+                },
+              },
+              completed: {
+                $sum: {
+                  $cond: [{ $eq: ['$status', 'completed'] }, 1, 0],
+                },
+              },
+              cancelled: {
+                $sum: {
+                  $cond: [{ $eq: ['$status', 'cancelled'] }, 1, 0],
+                },
+              },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              year: '$_id.year',
+              month: '$_id.month',
+              monthKey: {
+                $concat: [
+                  { $toString: '$_id.year' },
+                  '-',
+                  {
+                    $cond: [
+                      { $lt: ['$_id.month', 10] },
+                      { $concat: ['0', { $toString: '$_id.month' }] },
+                      { $toString: '$_id.month' },
+                    ],
+                  },
+                ],
+              },
+              totalAppointments: 1,
+              total: '$totalAppointments',
+              pending: 1,
+              confirmed: 1,
+              inProgress: 1,
+              completed: 1,
+              cancelled: 1,
+            },
+          },
+          {
+            $sort: {
+              year: 1,
+              month: 1,
+            },
+          },
+        ]),
+        AppointmentModel.aggregate([
+          {
+            $match: {
+              doctor: doctorId,
+              $or: [
+                { rating: { $gte: 1, $lte: 5 } },
+                { patientRating: { $gte: 1, $lte: 5 } },
+              ],
+            },
+          },
+          {
+            $addFields: {
+              ratingValue: {
+                $ifNull: ['$rating', '$patientRating'],
+              },
+            },
+          },
+          {
+            $group: {
+              _id: '$doctor',
+              averageRating: { $avg: '$ratingValue' },
+              ratingCount: { $sum: 1 },
+            },
+          },
+          {
+            $project: {
+              _id: 0,
+              doctorId: { $toString: '$_id' },
+              averageRating: { $round: ['$averageRating', 2] },
+              ratingCount: 1,
+            },
+          },
+        ]),
+      ]);
+
+    const revenue = revenueStats[0] ?? {
+      totalRevenue: 0,
+      paidTransactions: 0,
+    };
+    const totalAppointments = monthlyAppointmentVolume.reduce(
+      (total, month) => total + Number(month.totalAppointments ?? 0),
+      0,
+    );
+    const averageRating =
+      ratingsByDoctor.length > 0
+        ? ratingsByDoctor[0].averageRating
+        : 0;
+
+    const analytics = {
+      doctorId: String(doctorId),
+      totalRevenue: revenue.totalRevenue,
+      paidTransactions: revenue.paidTransactions,
+      totalAppointments,
+      monthlyAppointmentVolume,
+      ratingsByDoctor,
+      averageRating,
+    };
+
+    res.status(200).json({
+      success: true,
+      doctor: {
+        id: String(doctorId),
+        name: req.user?.name ?? null,
+        specialization: doctor.specialization ?? null,
+        location: doctor.location ?? null,
+        consultationFee: doctor.consultationFee ?? null,
+      },
+      ...analytics,
+      monthlyAppointments: monthlyAppointmentVolume,
+      analytics,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const analyticsRouter = express.Router();
+
+analyticsRouter.use(requireAuth);
+analyticsRouter.get(
+  '/operator',
+  requireRole('operator'),
+  getOperatorAnalytics,
+);
+
 const adminRouter = express.Router();
 
 adminRouter.use(requireAuth, requireRole('admin'));
@@ -5421,6 +5655,7 @@ apiRouter.use('/consultations', consultationsRouter);
 apiRouter.use('/consultation-notes', consultationsRouter);
 apiRouter.use('/prescriptions', prescriptionsRouter);
 apiRouter.use('/patients', patientHistoryRouter);
+apiRouter.use('/analytics', analyticsRouter);
 
 function createApp(): Application {
   const app = express();
@@ -5471,6 +5706,7 @@ function createApp(): Application {
   app.use('/api/consultation-notes', consultationsRouter);
   app.use('/api/prescriptions', prescriptionsRouter);
   app.use('/api/patients', patientHistoryRouter);
+  app.use('/api/analytics', analyticsRouter);
   app.use('/api/admin', adminRouter);
   app.use('/api/v1', apiRouter);
 
