@@ -355,6 +355,16 @@ const appointmentSchema = new Schema(
       ref: 'AppointmentSlot',
       required: true,
     },
+    consultationMode: {
+      type: String,
+      enum: ['in_person', 'online'],
+      default: 'in_person',
+    },
+    consultationFee: {
+      type: Number,
+      min: 0,
+      default: 0,
+    },
     status: {
       type: String,
       enum: ['pending', 'confirmed', 'completed', 'cancelled'],
@@ -1264,9 +1274,248 @@ function isAppointmentStatus(value: unknown): value is AppointmentStatus {
   );
 }
 
+const appointmentBookingSchema = z
+  .object({
+    slotId: z.string().trim().optional(),
+    slot: z.string().trim().optional(),
+    doctorId: z.string().trim().optional(),
+    doctor: z.string().trim().optional(),
+    date: z.string().trim().optional(),
+    appointmentDate: z.string().trim().optional(),
+    startTime: z.string().trim().optional(),
+    time: z.string().trim().optional(),
+    endTime: z.string().trim().optional(),
+    consultationMode: z.string().trim().optional(),
+    mode: z.string().trim().optional(),
+    reason: z.string().trim().max(1000).optional(),
+  })
+  .refine(
+    (data) => {
+      const hasSlot = Boolean(data.slotId ?? data.slot);
+      const hasSelection = Boolean(
+        (data.doctorId ?? data.doctor) &&
+          (data.date ?? data.appointmentDate) &&
+          (data.startTime ?? data.time),
+      );
+      return hasSlot || hasSelection;
+    },
+    {
+      message:
+        'slotId or doctor, date, and startTime are required to book an appointment',
+    },
+  );
+
+async function bookAppointment(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawSlotId = (body.slotId ?? body.slot) as string | undefined;
+    const rawDoctorId = (body.doctorId ?? body.doctor) as string | undefined;
+    const rawDate = (body.date ?? body.appointmentDate) as
+      | string
+      | undefined;
+    const rawStartTime = (body.startTime ?? body.time) as
+      | string
+      | undefined;
+    const rawEndTime = body.endTime as string | undefined;
+    const rawMode = (body.consultationMode ?? body.mode) as
+      | string
+      | undefined;
+    const reason = body.reason as string | undefined;
+
+    if (rawSlotId !== undefined && !mongoose.isValidObjectId(rawSlotId)) {
+      next(httpError(400, 'Invalid slot id'));
+      return;
+    }
+    if (rawDoctorId !== undefined && !mongoose.isValidObjectId(rawDoctorId)) {
+      next(httpError(400, 'Invalid doctor id'));
+      return;
+    }
+    if (rawStartTime !== undefined && !TIME_PATTERN.test(rawStartTime)) {
+      next(httpError(400, 'startTime must use HH:mm format'));
+      return;
+    }
+    if (rawEndTime !== undefined && !TIME_PATTERN.test(rawEndTime)) {
+      next(httpError(400, 'endTime must use HH:mm format'));
+      return;
+    }
+
+    const parsedDate =
+      rawDate !== undefined ? normalizeSlotDate(rawDate) : undefined;
+    let requestedMode: 'in_person' | 'online' | undefined;
+    if (rawMode !== undefined) {
+      requestedMode = normalizeConsultationMode(rawMode);
+      if (!requestedMode) {
+        next(httpError(400, 'Invalid consultation mode'));
+        return;
+      }
+    }
+
+    let slot;
+    if (rawSlotId) {
+      slot = await AppointmentSlotModel.findById(rawSlotId).lean();
+    } else {
+      if (!rawDoctorId || !parsedDate || !rawStartTime) {
+        next(
+          httpError(
+            400,
+            'doctor, date, and startTime are required when slotId is omitted',
+          ),
+        );
+        return;
+      }
+
+      let doctorLookupId = new mongoose.Types.ObjectId(rawDoctorId);
+      const doctorByUser = await DoctorModel.findOne({
+        user: doctorLookupId,
+      })
+        .select('_id')
+        .lean();
+      if (doctorByUser) {
+        doctorLookupId = doctorByUser._id;
+      }
+
+      slot = await AppointmentSlotModel.findOne({
+        doctor: doctorLookupId,
+        date: parsedDate,
+        startTime: rawStartTime,
+      }).lean();
+    }
+
+    if (!slot) {
+      next(httpError(404, 'Slot not found'));
+      return;
+    }
+
+    const doctor = await DoctorModel.findById(slot.doctor).lean();
+    if (!doctor) {
+      next(httpError(404, 'Doctor profile not found'));
+      return;
+    }
+
+    if (
+      rawDoctorId !== undefined &&
+      String(doctor._id) !== rawDoctorId &&
+      String(doctor.user) !== rawDoctorId
+    ) {
+      next(httpError(400, 'Doctor does not match the selected slot'));
+      return;
+    }
+
+    if (parsedDate !== undefined) {
+      const slotDate = normalizeSlotDate(slot.date);
+      if (slotDate.getTime() !== parsedDate.getTime()) {
+        next(
+          httpError(400, 'Appointment date does not match the selected slot'),
+        );
+        return;
+      }
+    }
+
+    if (rawStartTime !== undefined && rawStartTime !== slot.startTime) {
+      next(httpError(400, 'Selected time does not match the slot'));
+      return;
+    }
+    if (rawEndTime !== undefined && rawEndTime !== slot.endTime) {
+      next(httpError(400, 'Selected time does not match the slot'));
+      return;
+    }
+
+    const slotMode = (slot.consultationMode ?? 'in_person') as
+      | 'in_person'
+      | 'online';
+    if (requestedMode !== undefined && requestedMode !== slotMode) {
+      next(
+        httpError(400, 'Consultation mode does not match the selected slot'),
+      );
+      return;
+    }
+
+    const activeAppointment = await AppointmentModel.exists({
+      slot: slot._id,
+      status: { $in: ['pending', 'confirmed'] },
+    });
+
+    if (activeAppointment || slot.status === 'booked') {
+      next(httpError(409, 'Slot is already booked'));
+      return;
+    }
+
+    if (slot.status !== 'available') {
+      next(httpError(409, `Slot is ${slot.status} and unavailable`));
+      return;
+    }
+
+    const claimedSlot = await AppointmentSlotModel.findOneAndUpdate(
+      { _id: slot._id, status: 'available' },
+      { $set: { status: 'booked' } },
+      { returnDocument: 'after', runValidators: true },
+    ).lean();
+
+    if (!claimedSlot) {
+      next(httpError(409, 'Slot is no longer available'));
+      return;
+    }
+
+    const consultationFee =
+      typeof slot.consultationFee === 'number'
+        ? slot.consultationFee
+        : Number(doctor.consultationFee ?? 0);
+
+    const payload: Record<string, unknown> = {
+      patient: new mongoose.Types.ObjectId(req.user!.id),
+      doctor: new mongoose.Types.ObjectId(String(doctor._id)),
+      department: new mongoose.Types.ObjectId(String(doctor.department)),
+      slot: new mongoose.Types.ObjectId(String(slot._id)),
+      consultationMode: slotMode,
+      consultationFee,
+      status: 'confirmed',
+    };
+
+    if (typeof reason === 'string' && reason.length > 0) {
+      payload.reason = reason;
+    }
+
+    try {
+      const appointment = await AppointmentModel.create(
+        payload as unknown as Partial<Appointment>,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: 'Appointment booked successfully',
+        appointment: appointment.toObject(),
+      });
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        next(httpError(409, 'Slot is already booked'));
+        return;
+      }
+
+      await AppointmentSlotModel.updateOne(
+        { _id: slot._id, status: 'booked' },
+        { $set: { status: 'available' } },
+      );
+      next(error);
+    }
+  } catch (error) {
+    next(error);
+  }
+}
+
 const appointmentsRouter = express.Router();
 
 appointmentsRouter.use(requireAuth);
+
+appointmentsRouter.post(
+  '/',
+  requireRole('patient'),
+  validate({ body: appointmentBookingSchema }),
+  bookAppointment,
+);
 
 appointmentsRouter.get('/', async (req, res, next) => {
   try {
@@ -1433,11 +1682,16 @@ function normalizeConsultationMode(
 }
 
 function normalizeSlotDate(value: unknown): Date {
-  if (typeof value !== 'string' || value.trim() === '') {
+  let parsed: Date;
+
+  if (value instanceof Date) {
+    parsed = value;
+  } else if (typeof value === 'string' && value.trim() !== '') {
+    parsed = new Date(value);
+  } else {
     throw httpError(400, 'Invalid date');
   }
 
-  const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) {
     throw httpError(400, 'Invalid date');
   }
@@ -3728,6 +3982,7 @@ function createApp(): Application {
   app.use(express.urlencoded({ extended: true }));
 
   app.use('/api/appointments', appointmentsRouter);
+  app.use('/api/v1/appointments', appointmentsRouter);
   app.use('/api/slots', slotsRouter);
   app.use('/api/doctors', doctorsRouter);
   app.use('/api/specialists', doctorsRouter);
