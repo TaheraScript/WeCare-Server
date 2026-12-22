@@ -117,7 +117,7 @@ const userSchema = new Schema(
     },
     role: {
       type: String,
-      enum: ['patient', 'doctor', 'admin'],
+      enum: ['patient', 'operator', 'admin'],
       default: 'patient',
     },
     dateOfBirth: {
@@ -642,7 +642,7 @@ const PASSWORD_PATHS = new Set([
   '/reset-password',
   '/change-password',
 ]);
-const REGISTERABLE_ROLES = new Set(['patient', 'doctor']);
+const REGISTERABLE_ROLES = new Set(['patient', 'operator']);
 
 interface AuthRequestBody {
   password?: unknown;
@@ -730,7 +730,7 @@ function createAuth(db: Db, client?: MongoClient) {
       modelName: 'users',
       additionalFields: {
         role: {
-          type: ['patient', 'doctor', 'admin'],
+          type: ['patient', 'operator', 'admin'],
           required: false,
           defaultValue: 'patient',
           input: true,
@@ -800,7 +800,7 @@ function createAuth(db: Db, client?: MongoClient) {
             !REGISTERABLE_ROLES.has(body.role)
           ) {
             throw new APIError('FORBIDDEN', {
-              message: 'Only patient and doctor accounts can be registered.',
+              message: 'Only patient and operator accounts can be registered.',
             });
           }
         }
@@ -830,7 +830,7 @@ function createAuth(db: Db, client?: MongoClient) {
 
             if (!REGISTERABLE_ROLES.has(role)) {
               throw new APIError('BAD_REQUEST', {
-                message: 'Role must be either patient or doctor.',
+                message: 'Role must be either patient or operator.',
               });
             }
 
@@ -873,7 +873,7 @@ function isAuthInitialized(): boolean {
   return authInstance !== undefined;
 }
 
-type UserRole = 'patient' | 'doctor' | 'admin';
+type UserRole = 'patient' | 'operator' | 'admin';
 
 interface AuthUser {
   id: string;
@@ -891,10 +891,31 @@ declare global {
 }
 
 function toUserRole(value: unknown): UserRole | undefined {
-  if (value === 'patient' || value === 'doctor' || value === 'admin') {
+  if (value === 'patient' || value === 'operator' || value === 'admin') {
     return value;
   }
   return undefined;
+}
+
+async function findActiveUserById(id: string): Promise<AuthUser | null> {
+  if (!mongoose.isValidObjectId(id)) {
+    return null;
+  }
+
+  const user = await UserModel.findById(id)
+    .select('name email role isActive')
+    .lean();
+
+  if (!user || user.isActive === false) {
+    return null;
+  }
+
+  return {
+    id: String(user._id),
+    name: user.name,
+    email: user.email,
+    role: toUserRole(user.role) ?? 'patient',
+  };
 }
 
 async function getUserFromJwt(token: string): Promise<AuthUser | null> {
@@ -907,21 +928,18 @@ async function getUserFromJwt(token: string): Promise<AuthUser | null> {
     return null;
   }
 
-  const id =
+  const userId =
     typeof payload.sub === 'string'
       ? payload.sub
       : typeof payload.id === 'string'
         ? payload.id
         : undefined;
-  const email = typeof payload.email === 'string' ? payload.email : undefined;
-  const name = typeof payload.name === 'string' ? payload.name : '';
-  const role = toUserRole(payload.role);
 
-  if (!id || !email || !role) {
+  if (!userId) {
     return null;
   }
 
-  return { id, email, name, role };
+  return findActiveUserById(userId);
 }
 
 async function getUserFromSession(req: Request): Promise<AuthUser | null> {
@@ -930,7 +948,7 @@ async function getUserFromSession(req: Request): Promise<AuthUser | null> {
     headers: fromNodeHeaders(req.headers),
   });
 
-  if (!session) {
+  if (!session || session.user.isActive === false) {
     return null;
   }
 
@@ -1085,6 +1103,412 @@ function getCurrentUser(req: Request, res: Response): void {
   });
 }
 
+async function loadAppointment(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid appointment id'));
+      return;
+    }
+
+    const appointment = await AppointmentModel.findById(id).lean();
+    if (!appointment) {
+      next(httpError(404, 'Appointment not found'));
+      return;
+    }
+
+    res.locals.appointment = appointment;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+function requireAppointmentAccess(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (!req.user) {
+    next(httpError(401, 'Authentication required'));
+    return;
+  }
+
+  const appointment = res.locals.appointment as
+    | { patient?: unknown }
+    | undefined;
+
+  if (!appointment) {
+    next(httpError(404, 'Appointment not found'));
+    return;
+  }
+
+  if (
+    req.user.role === 'patient' &&
+    String(appointment.patient) !== req.user.id
+  ) {
+    next(httpError(403, 'You do not have access to this appointment'));
+    return;
+  }
+
+  next();
+}
+
+type SlotStatus = 'available' | 'booked' | 'cancelled' | 'blocked';
+type AppointmentStatus = 'pending' | 'confirmed' | 'completed' | 'cancelled';
+
+const SLOT_STATUSES: SlotStatus[] = [
+  'available',
+  'booked',
+  'cancelled',
+  'blocked',
+];
+const APPOINTMENT_STATUSES: AppointmentStatus[] = [
+  'pending',
+  'confirmed',
+  'completed',
+  'cancelled',
+];
+
+function isSlotStatus(value: unknown): value is SlotStatus {
+  return (
+    typeof value === 'string' &&
+    (SLOT_STATUSES as string[]).includes(value)
+  );
+}
+
+function isAppointmentStatus(value: unknown): value is AppointmentStatus {
+  return (
+    typeof value === 'string' &&
+    (APPOINTMENT_STATUSES as string[]).includes(value)
+  );
+}
+
+const appointmentsRouter = express.Router();
+
+appointmentsRouter.use(requireAuth);
+
+appointmentsRouter.get('/', async (req, res, next) => {
+  try {
+    const user = req.user!;
+    const filter =
+      user.role === 'patient'
+        ? { patient: new mongoose.Types.ObjectId(user.id) }
+        : {};
+
+    const appointments = await AppointmentModel.find(filter)
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+
+    res.status(200).json({ success: true, appointments });
+  } catch (error) {
+    next(error);
+  }
+});
+
+appointmentsRouter.get(
+  '/:id',
+  loadAppointment,
+  requireAppointmentAccess,
+  (_req, res) => {
+    res.status(200).json({
+      success: true,
+      appointment: res.locals.appointment,
+    });
+  },
+);
+
+appointmentsRouter.patch(
+  '/:id',
+  loadAppointment,
+  requireAppointmentAccess,
+  async (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const updates: Record<string, unknown> = {};
+
+      if (typeof body.reason === 'string') {
+        updates.reason = body.reason;
+      }
+      if (typeof body.cancellationReason === 'string') {
+        updates.cancellationReason = body.cancellationReason;
+      }
+
+      if (req.user!.role !== 'patient' && body.status !== undefined) {
+        if (!isAppointmentStatus(body.status)) {
+          next(httpError(400, 'Invalid appointment status'));
+          return;
+        }
+        updates.status = body.status;
+      }
+
+      if (Object.keys(updates).length === 0) {
+        next(httpError(400, 'No valid fields to update'));
+        return;
+      }
+
+      const appointment = await AppointmentModel.findByIdAndUpdate(
+        req.params.id,
+        { $set: updates },
+        { new: true, runValidators: true },
+      ).lean();
+
+      res.status(200).json({ success: true, appointment });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+appointmentsRouter.delete(
+  '/:id',
+  loadAppointment,
+  requireAppointmentAccess,
+  async (req, res, next) => {
+    try {
+      const appointment = await AppointmentModel.findByIdAndDelete(
+        req.params.id,
+      ).lean();
+
+      res.status(200).json({ success: true, appointment });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+const slotsRouter = express.Router();
+
+slotsRouter.use(requireAuth);
+
+slotsRouter.get('/', async (req, res, next) => {
+  try {
+    const filter: Record<string, unknown> = {};
+    const { doctor, date, status } = req.query;
+
+    if (doctor !== undefined) {
+      if (typeof doctor !== 'string' || !mongoose.isValidObjectId(doctor)) {
+        next(httpError(400, 'Invalid doctor id'));
+        return;
+      }
+      filter.doctor = new mongoose.Types.ObjectId(doctor);
+    }
+
+    if (date !== undefined) {
+      if (typeof date !== 'string' || Number.isNaN(Date.parse(date))) {
+        next(httpError(400, 'Invalid date'));
+        return;
+      }
+      filter.date = new Date(date);
+    }
+
+    if (status !== undefined) {
+      if (!isSlotStatus(status)) {
+        next(httpError(400, 'Invalid slot status'));
+        return;
+      }
+      filter.status = status;
+    }
+
+    const slots = await AppointmentSlotModel.find(filter)
+      .sort({ date: 1, startTime: 1 })
+      .limit(200)
+      .lean();
+
+    res.status(200).json({ success: true, slots });
+  } catch (error) {
+    next(error);
+  }
+});
+
+slotsRouter.post(
+  '/',
+  requireRole('operator', 'admin'),
+  async (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const { doctor, date, startTime, endTime, status } = body;
+
+      if (
+        typeof doctor !== 'string' ||
+        !mongoose.isValidObjectId(doctor)
+      ) {
+        next(httpError(400, 'Invalid doctor id'));
+        return;
+      }
+
+      if (typeof date !== 'string' || Number.isNaN(Date.parse(date))) {
+        next(httpError(400, 'Invalid date'));
+        return;
+      }
+
+      if (
+        typeof startTime !== 'string' ||
+        typeof endTime !== 'string' ||
+        !TIME_PATTERN.test(startTime) ||
+        !TIME_PATTERN.test(endTime) ||
+        endTime <= startTime
+      ) {
+        next(
+          httpError(400, 'startTime and endTime must be valid HH:mm times'),
+        );
+        return;
+      }
+
+      let slotStatus: SlotStatus | undefined;
+      if (status !== undefined) {
+        if (!isSlotStatus(status)) {
+          next(httpError(400, 'Invalid slot status'));
+          return;
+        }
+        slotStatus = status;
+      }
+
+      const slot = await AppointmentSlotModel.create({
+        doctor: new mongoose.Types.ObjectId(doctor),
+        date: new Date(date),
+        startTime,
+        endTime,
+        ...(slotStatus ? { status: slotStatus } : {}),
+      });
+
+      res.status(201).json({ success: true, slot: slot.toObject() });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+slotsRouter.patch(
+  '/:id',
+  requireRole('operator', 'admin'),
+  async (req, res, next) => {
+    try {
+      const id = req.params.id;
+      if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+        next(httpError(400, 'Invalid slot id'));
+        return;
+      }
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const updates: Record<string, unknown> = {};
+
+      if (body.doctor !== undefined) {
+        if (
+          typeof body.doctor !== 'string' ||
+          !mongoose.isValidObjectId(body.doctor)
+        ) {
+          next(httpError(400, 'Invalid doctor id'));
+          return;
+        }
+        updates.doctor = new mongoose.Types.ObjectId(body.doctor);
+      }
+
+      if (body.date !== undefined) {
+        if (
+          typeof body.date !== 'string' ||
+          Number.isNaN(Date.parse(body.date))
+        ) {
+          next(httpError(400, 'Invalid date'));
+          return;
+        }
+        updates.date = new Date(body.date);
+      }
+
+      if (body.startTime !== undefined) {
+        if (
+          typeof body.startTime !== 'string' ||
+          !TIME_PATTERN.test(body.startTime)
+        ) {
+          next(httpError(400, 'startTime must use HH:mm format'));
+          return;
+        }
+        updates.startTime = body.startTime;
+      }
+
+      if (body.endTime !== undefined) {
+        if (
+          typeof body.endTime !== 'string' ||
+          !TIME_PATTERN.test(body.endTime)
+        ) {
+          next(httpError(400, 'endTime must use HH:mm format'));
+          return;
+        }
+        updates.endTime = body.endTime;
+      }
+
+      if (body.status !== undefined) {
+        if (!isSlotStatus(body.status)) {
+          next(httpError(400, 'Invalid slot status'));
+          return;
+        }
+        updates.status = body.status;
+      }
+
+      if (Object.keys(updates).length === 0) {
+        next(httpError(400, 'No valid fields to update'));
+        return;
+      }
+
+      const slot = await AppointmentSlotModel.findByIdAndUpdate(
+        id,
+        { $set: updates },
+        { new: true, runValidators: true },
+      ).lean();
+
+      if (!slot) {
+        next(httpError(404, 'Slot not found'));
+        return;
+      }
+
+      res.status(200).json({ success: true, slot });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+slotsRouter.delete(
+  '/:id',
+  requireRole('operator', 'admin'),
+  async (req, res, next) => {
+    try {
+      const id = req.params.id;
+      if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+        next(httpError(400, 'Invalid slot id'));
+        return;
+      }
+
+      const slot = await AppointmentSlotModel.findByIdAndDelete(id).lean();
+      if (!slot) {
+        next(httpError(404, 'Slot not found'));
+        return;
+      }
+
+      res.status(200).json({ success: true, slot });
+    } catch (error) {
+      next(error);
+    }
+  },
+);
+
+const adminRouter = express.Router();
+
+adminRouter.use(requireAuth, requireRole('admin'));
+adminRouter.use((req, res) => {
+  res.status(200).json({
+    success: true,
+    area: 'admin',
+    path: req.originalUrl,
+    user: req.user,
+  });
+});
+
 const healthRouter = express.Router();
 
 healthRouter.get('/', getHealth);
@@ -1126,6 +1550,9 @@ function createApp(auth?: AuthInstance): Application {
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
 
+  app.use('/api/appointments', appointmentsRouter);
+  app.use('/api/slots', slotsRouter);
+  app.use('/api/admin', adminRouter);
   app.use('/api/v1', apiRouter);
 
   app.use(notFound);
