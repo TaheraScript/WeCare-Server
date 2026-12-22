@@ -1,4 +1,6 @@
 import type { Server } from 'node:http';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { mongodbAdapter } from '@better-auth/mongo-adapter';
 import { betterAuth } from 'better-auth';
@@ -17,7 +19,8 @@ import express, {
 import createHttpError from 'http-errors';
 import type { Db, MongoClient } from 'mongodb';
 import mongoose, { model, Schema, type InferSchemaType } from 'mongoose';
-import { ZodError, type ZodType } from 'zod';
+import multer from 'multer';
+import { z, ZodError, type ZodType } from 'zod';
 
 dotenv.config();
 
@@ -73,7 +76,11 @@ const env = Object.freeze({
   GOOGLE_CLIENT_ID: googleClientId,
   GOOGLE_CLIENT_SECRET: googleClientSecret,
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN?.trim() || '7d',
+  IMGBB_API_KEY: process.env.IMGBB_API_KEY?.trim() || undefined,
 });
+
+const IMGBB_UPLOAD_URL =
+  process.env.IMGBB_API_URL?.trim() || 'https://api.imgbb.com/1/upload';
 
 type HttpError = createHttpError.HttpError;
 
@@ -114,6 +121,11 @@ const userSchema = new Schema(
       type: String,
       trim: true,
       match: [/^\+?[0-9\s-]{7,20}$/, 'Invalid phone number'],
+    },
+    bio: {
+      type: String,
+      trim: true,
+      maxlength: 1000,
     },
     role: {
       type: String,
@@ -740,6 +752,10 @@ function createAuth(db: Db, client?: MongoClient) {
           type: 'string',
           required: false,
         },
+        bio: {
+          type: 'string',
+          required: false,
+        },
         dateOfBirth: {
           type: 'date',
           required: false,
@@ -871,6 +887,15 @@ function getAuth(): AuthInstance {
 
 function isAuthInitialized(): boolean {
   return authInstance !== undefined;
+}
+
+let authRequestHandler: ReturnType<typeof toNodeHandler> | undefined;
+
+function getAuthRequestHandler(): ReturnType<typeof toNodeHandler> {
+  if (!authRequestHandler) {
+    authRequestHandler = toNodeHandler(getAuth());
+  }
+  return authRequestHandler;
 }
 
 type UserRole = 'patient' | 'operator' | 'admin';
@@ -1062,6 +1087,15 @@ function errorHandler(
   res: Response,
   _next: NextFunction,
 ): void {
+  if (err instanceof multer.MulterError) {
+    const message =
+      err.code === 'LIMIT_FILE_SIZE'
+        ? 'Image file is too large (max 5MB)'
+        : err.message;
+    res.status(400).json({ success: false, message });
+    return;
+  }
+
   const statusCode =
     isHttpError(err) && err.status >= 400 && err.status < 600 ? err.status : 500;
 
@@ -1497,9 +1531,334 @@ slotsRouter.delete(
   },
 );
 
+const profileImageUrlSchema = z
+  .string()
+  .trim()
+  .url('Invalid profile image URL')
+  .max(2048);
+
+const profileUpdateSchema = z
+  .object({
+    name: z.string().trim().min(2).max(100).optional(),
+    phone: z
+      .string()
+      .trim()
+      .regex(/^\+?[0-9\s-]{7,20}$/, 'Invalid phone number')
+      .nullable()
+      .optional(),
+    bio: z.string().trim().max(1000).nullable().optional(),
+    dateOfBirth: z
+      .string()
+      .refine(
+        (value) => !Number.isNaN(Date.parse(value)),
+        'Invalid date of birth',
+      )
+      .transform((value) => new Date(value))
+      .nullable()
+      .optional(),
+    gender: z.enum(['male', 'female', 'other']).nullable().optional(),
+    address: z.string().trim().max(500).nullable().optional(),
+    profileImageUrl: profileImageUrlSchema.nullable().optional(),
+    image: profileImageUrlSchema.nullable().optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one profile field is required',
+  });
+
+const ALLOWED_IMAGE_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+]);
+
+const profileImageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, callback) => {
+    if (!ALLOWED_IMAGE_TYPES.has(file.mimetype)) {
+      callback(
+        httpError(400, 'Only JPEG, PNG, WEBP, or GIF images are allowed'),
+      );
+      return;
+    }
+    callback(null, true);
+  },
+});
+
+function serializeProfile(user: Record<string, unknown>) {
+  return {
+    id: String(user._id),
+    name: user.name ?? null,
+    email: user.email ?? null,
+    emailVerified: user.emailVerified ?? false,
+    role: user.role ?? 'patient',
+    phone: user.phone ?? null,
+    bio: user.bio ?? null,
+    dateOfBirth: user.dateOfBirth ?? null,
+    gender: user.gender ?? null,
+    address: user.address ?? null,
+    profileImageUrl: user.image ?? null,
+    isActive: user.isActive ?? true,
+    createdAt: user.createdAt ?? null,
+    updatedAt: user.updatedAt ?? null,
+  };
+}
+
+function resolveProfileUserId(req: Request): string | null {
+  const param = req.params.userId;
+  const userId = typeof param === 'string' ? param : req.user?.id;
+
+  if (!userId || !mongoose.isValidObjectId(userId)) {
+    return null;
+  }
+
+  return userId;
+}
+
+function requireSelfOrAdmin() {
+  return (req: Request, _res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      next(httpError(401, 'Authentication required'));
+      return;
+    }
+
+    const targetId = req.params.userId;
+
+    if (
+      req.user.role === 'admin' ||
+      (typeof targetId === 'string' && targetId === req.user.id)
+    ) {
+      next();
+      return;
+    }
+
+    next(httpError(403, 'You do not have permission to access this profile'));
+  };
+}
+
+async function getProfile(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const userId = resolveProfileUserId(req);
+    if (!userId) {
+      next(httpError(400, 'Invalid user id'));
+      return;
+    }
+
+    const user = await UserModel.findById(userId).select('-__v').lean();
+    if (!user) {
+      next(httpError(404, 'User profile not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      profile: serializeProfile(user as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function updateProfile(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const userId = resolveProfileUserId(req);
+    if (!userId) {
+      next(httpError(400, 'Invalid user id'));
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const updates: Record<string, unknown> = {};
+
+    if (body.name !== undefined) {
+      updates.name = body.name;
+    }
+    if (body.phone !== undefined) {
+      updates.phone = body.phone;
+    }
+    if (body.bio !== undefined) {
+      updates.bio = body.bio;
+    }
+    if (body.dateOfBirth !== undefined) {
+      updates.dateOfBirth = body.dateOfBirth;
+    }
+    if (body.gender !== undefined) {
+      updates.gender = body.gender;
+    }
+    if (body.address !== undefined) {
+      updates.address = body.address;
+    }
+
+    const imageUrl =
+      body.profileImageUrl !== undefined ? body.profileImageUrl : body.image;
+    if (imageUrl !== undefined) {
+      updates.image = imageUrl;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      next(httpError(400, 'No valid profile fields to update'));
+      return;
+    }
+
+    const user = await UserModel.findByIdAndUpdate(
+      userId,
+      { $set: updates },
+      { new: true, runValidators: true },
+    )
+      .select('-__v')
+      .lean();
+
+    if (!user) {
+      next(httpError(404, 'User profile not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Profile updated successfully',
+      profile: serializeProfile(user as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function uploadImageToImgBB(file: Express.Multer.File): Promise<string> {
+  if (!env.IMGBB_API_KEY) {
+    throw httpError(503, 'Profile image upload is not configured');
+  }
+
+  const formData = new FormData();
+  formData.append('image', file.buffer.toString('base64'));
+  if (file.originalname) {
+    formData.append('name', file.originalname);
+  }
+
+  let upstream: Awaited<ReturnType<typeof fetch>>;
+  try {
+    upstream = await fetch(
+      `${IMGBB_UPLOAD_URL}?key=${encodeURIComponent(env.IMGBB_API_KEY)}`,
+      {
+        method: 'POST',
+        body: formData,
+        signal: AbortSignal.timeout(15000),
+      },
+    );
+  } catch {
+    throw httpError(502, 'Unable to reach the image upload service');
+  }
+
+  const payload = (await upstream.json().catch(() => null)) as {
+    success?: boolean;
+    data?: { url?: string; display_url?: string };
+  } | null;
+
+  const imageUrl = payload?.data?.url ?? payload?.data?.display_url;
+  if (!upstream.ok || !payload?.success || !imageUrl) {
+    throw httpError(502, 'Failed to upload profile image');
+  }
+
+  return imageUrl;
+}
+
+async function uploadProfileImage(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const userId = resolveProfileUserId(req);
+    if (!userId) {
+      next(httpError(400, 'Invalid user id'));
+      return;
+    }
+
+    if (!req.file) {
+      next(httpError(400, 'Profile image file is required'));
+      return;
+    }
+
+    const existingUser = await UserModel.findById(userId)
+      .select('_id')
+      .lean();
+    if (!existingUser) {
+      next(httpError(404, 'User profile not found'));
+      return;
+    }
+
+    const profileImageUrl = await uploadImageToImgBB(req.file);
+
+    const user = await UserModel.findByIdAndUpdate(
+      userId,
+      { $set: { image: profileImageUrl } },
+      { new: true, runValidators: true },
+    )
+      .select('-__v')
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      message: 'Profile image uploaded successfully',
+      profileImageUrl,
+      profile: serializeProfile(user as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const profileRouter = express.Router();
+
+profileRouter.use(requireAuth);
+profileRouter.get('/', getProfile);
+profileRouter.patch(
+  '/',
+  validate({ body: profileUpdateSchema }),
+  updateProfile,
+);
+profileRouter.post(
+  '/image',
+  profileImageUpload.single('image'),
+  uploadProfileImage,
+);
+profileRouter.get('/:userId', requireSelfOrAdmin(), getProfile);
+profileRouter.patch(
+  '/:userId',
+  requireSelfOrAdmin(),
+  validate({ body: profileUpdateSchema }),
+  updateProfile,
+);
+profileRouter.post(
+  '/:userId/image',
+  requireSelfOrAdmin(),
+  profileImageUpload.single('image'),
+  uploadProfileImage,
+);
+
 const adminRouter = express.Router();
 
 adminRouter.use(requireAuth, requireRole('admin'));
+adminRouter.get('/users/:userId/profile', getProfile);
+adminRouter.patch(
+  '/users/:userId/profile',
+  validate({ body: profileUpdateSchema }),
+  updateProfile,
+);
+adminRouter.post(
+  '/users/:userId/image',
+  profileImageUpload.single('image'),
+  uploadProfileImage,
+);
 adminRouter.use((req, res) => {
   res.status(200).json({
     success: true,
@@ -1521,8 +1880,9 @@ const apiRouter = express.Router();
 
 apiRouter.use('/health', healthRouter);
 apiRouter.use('/auth', authRouter);
+apiRouter.use('/profile', profileRouter);
 
-function createApp(auth?: AuthInstance): Application {
+function createApp(): Application {
   const app = express();
 
   app.disable('x-powered-by');
@@ -1543,9 +1903,14 @@ function createApp(auth?: AuthInstance): Application {
     }),
   );
 
-  if (auth) {
-    app.all('/api/auth/*splat', toNodeHandler(auth));
-  }
+  app.all('/api/auth/*splat', (req, res, next) => {
+    if (!isAuthInitialized()) {
+      next(httpError(503, 'Authentication is not configured'));
+      return;
+    }
+
+    Promise.resolve(getAuthRequestHandler()(req, res)).catch(next);
+  });
 
   app.use(express.json());
   app.use(express.urlencoded({ extended: true }));
@@ -1561,10 +1926,7 @@ function createApp(auth?: AuthInstance): Application {
   return app;
 }
 
-let server: Server | undefined;
-let isShuttingDown = false;
-
-async function startServer(): Promise<void> {
+async function initialize(): Promise<void> {
   if (env.MONGODB_URI) {
     await connectDatabase();
   } else if (env.NODE_ENV === 'production') {
@@ -1575,18 +1937,26 @@ async function startServer(): Promise<void> {
     );
   }
 
-  let auth: AuthInstance | undefined;
-
   if (mongoose.connection.db) {
-    auth = initAuth(mongoose.connection.db, mongoose.connection.getClient());
+    initAuth(mongoose.connection.db, mongoose.connection.getClient());
   } else {
     console.warn(
       'MONGODB_URI is not set; authentication routes are disabled.',
     );
   }
+}
 
-  const app = createApp(auth);
+await initialize().catch((error) => {
+  console.error('Failed to start server:', error);
+  process.exit(1);
+});
 
+const app = createApp();
+
+let server: Server | undefined;
+let isShuttingDown = false;
+
+function startServer(): void {
   server = app.listen(env.PORT, () => {
     console.log(
       `Server listening on http://localhost:${env.PORT} (${env.NODE_ENV})`,
@@ -1620,7 +1990,12 @@ process.on('SIGTERM', () => {
   void shutdown('SIGTERM');
 });
 
-startServer().catch((error) => {
-  console.error('Failed to start server:', error);
-  process.exit(1);
-});
+const isMainModule =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  startServer();
+}
+
+export default app;
