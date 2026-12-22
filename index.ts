@@ -296,6 +296,16 @@ const appointmentSlotSchema = new Schema(
         message: 'endTime must be later than startTime',
       },
     },
+    consultationFee: {
+      type: Number,
+      required: true,
+      min: 0,
+    },
+    consultationMode: {
+      type: String,
+      enum: ['in_person', 'online'],
+      default: 'in_person',
+    },
     status: {
       type: String,
       enum: ['available', 'booked', 'cancelled', 'blocked'],
@@ -309,7 +319,13 @@ appointmentSlotSchema.index(
   { doctor: 1, date: 1, startTime: 1 },
   { unique: true, name: 'unique_doctor_slot' },
 );
-appointmentSlotSchema.index({ doctor: 1, date: 1, status: 1 });
+appointmentSlotSchema.index({
+  doctor: 1,
+  date: 1,
+  status: 1,
+  startTime: 1,
+  endTime: 1,
+});
 
 type AppointmentSlot = InferSchemaType<typeof appointmentSlotSchema>;
 const AppointmentSlotModel = model<AppointmentSlot>(
@@ -1342,219 +1358,647 @@ appointmentsRouter.delete(
   },
 );
 
-const slotsRouter = express.Router();
+const consultationModeSchema = z.preprocess(
+  (value) => normalizeConsultationMode(value),
+  z.enum(['in_person', 'online']),
+);
 
-slotsRouter.use(requireAuth);
+const slotDateSchema = z
+  .string()
+  .trim()
+  .refine((value) => !Number.isNaN(Date.parse(value)), 'Invalid date')
+  .transform((value) => normalizeSlotDate(value));
 
-slotsRouter.get('/', async (req, res, next) => {
+const slotTimeSchema = z
+  .string()
+  .trim()
+  .regex(TIME_PATTERN, 'Times must use HH:mm format');
+
+const slotCreateSchema = z
+  .object({
+    date: slotDateSchema,
+    startTime: slotTimeSchema,
+    endTime: slotTimeSchema,
+    consultationFee: z.number().min(0).optional(),
+    consultationMode: consultationModeSchema.optional(),
+    status: z.enum(['available', 'booked', 'cancelled', 'blocked']).optional(),
+  })
+  .refine((data) => data.endTime > data.startTime, {
+    message: 'endTime must be later than startTime',
+    path: ['endTime'],
+  });
+
+const slotUpdateSchema = z
+  .object({
+    date: slotDateSchema.optional(),
+    startTime: slotTimeSchema.optional(),
+    endTime: slotTimeSchema.optional(),
+    consultationFee: z.number().min(0).optional(),
+    consultationMode: consultationModeSchema.optional(),
+    status: z.enum(['available', 'booked', 'cancelled', 'blocked']).optional(),
+  })
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one slot field is required',
+  });
+
+function normalizeConsultationMode(
+  value: unknown,
+): 'in_person' | 'online' | undefined {
+  if (typeof value !== 'string') {
+    return undefined;
+  }
+
+  const normalized = value
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+
+  if (
+    ['in_person', 'offline', 'physical', 'inperson', 'face_to_face'].includes(
+      normalized,
+    )
+  ) {
+    return 'in_person';
+  }
+
+  if (
+    ['online', 'video', 'virtual', 'telemedicine', 'remote'].includes(
+      normalized,
+    )
+  ) {
+    return 'online';
+  }
+
+  return undefined;
+}
+
+function normalizeSlotDate(value: unknown): Date {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw httpError(400, 'Invalid date');
+  }
+
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    throw httpError(400, 'Invalid date');
+  }
+
+  return new Date(
+    Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate()),
+  );
+}
+
+function parseSlotQueryDate(value: unknown): Date | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  return normalizeSlotDate(value);
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 11000
+  );
+}
+
+async function findPopulatedSlotById(id: string) {
+  return AppointmentSlotModel.findById(id)
+    .populate({
+      path: 'doctor',
+      populate: { path: 'user', select: 'name image' },
+    })
+    .lean();
+}
+
+async function getSessionDoctorProfile(
+  req: Request,
+): Promise<Record<string, unknown>> {
+  if (!req.user) {
+    throw httpError(401, 'Authentication required');
+  }
+
+  const doctor = await DoctorModel.findOne({
+    user: new mongoose.Types.ObjectId(req.user.id),
+  }).lean();
+
+  if (!doctor) {
+    throw httpError(404, 'Doctor profile not found');
+  }
+
+  return doctor as unknown as Record<string, unknown>;
+}
+
+function serializeSlot(slot: Record<string, unknown>) {
+  const rawDoctor = slot.doctor;
+  const populatedDoctor =
+    rawDoctor &&
+    typeof rawDoctor === 'object' &&
+    !Array.isArray(rawDoctor) &&
+    'specialization' in rawDoctor
+      ? (rawDoctor as Record<string, unknown>)
+      : null;
+  const populatedUser =
+    populatedDoctor && isPopulatedRecord(populatedDoctor.user)
+      ? populatedDoctor.user
+      : null;
+  const doctorId = populatedDoctor
+    ? String(populatedDoctor._id)
+    : rawDoctor
+      ? String(rawDoctor)
+      : null;
+  const verificationStatus =
+    typeof populatedDoctor?.verificationStatus === 'string'
+      ? populatedDoctor.verificationStatus
+      : undefined;
+
+  return {
+    id: String(slot._id),
+    doctor: doctorId,
+    doctorId,
+    doctorProfile: populatedDoctor
+      ? {
+          id: String(populatedDoctor._id),
+          userId: populatedUser
+            ? String(populatedUser._id)
+            : populatedDoctor.user
+              ? String(populatedDoctor.user)
+              : null,
+          name: populatedUser?.name ?? null,
+          image: populatedUser?.image ?? null,
+          specialization: populatedDoctor.specialization ?? null,
+          specialty: populatedDoctor.specialization ?? null,
+          location: populatedDoctor.location ?? null,
+          consultationFee: populatedDoctor.consultationFee ?? null,
+          verificationStatus: verificationStatus ?? null,
+          isVerified: verificationStatus === 'verified',
+        }
+      : null,
+    date: slot.date ?? null,
+    startTime: slot.startTime ?? null,
+    endTime: slot.endTime ?? null,
+    consultationFee:
+      slot.consultationFee ?? populatedDoctor?.consultationFee ?? null,
+    consultationMode: slot.consultationMode ?? 'in_person',
+    status: slot.status ?? 'available',
+    createdAt: slot.createdAt ?? null,
+    updatedAt: slot.updatedAt ?? null,
+  };
+}
+
+async function hasSlotOverlap(params: {
+  doctorId: unknown;
+  date: Date;
+  startTime: string;
+  endTime: string;
+  excludeSlotId?: string;
+}): Promise<boolean> {
+  const filter: Record<string, unknown> = {
+    doctor: params.doctorId,
+    date: params.date,
+    status: { $ne: 'cancelled' },
+    startTime: { $lt: params.endTime },
+    endTime: { $gt: params.startTime },
+  };
+
+  if (params.excludeSlotId) {
+    filter._id = { $ne: params.excludeSlotId };
+  }
+
+  return Boolean(await AppointmentSlotModel.exists(filter));
+}
+
+function buildSlotListFilter(
+  req: Request,
+): mongoose.QueryFilter<AppointmentSlot> {
+  const filter: mongoose.QueryFilter<AppointmentSlot> = {};
+
+  const doctorParam = getQueryString(req.query.doctor ?? req.query.doctorId);
+  if (doctorParam !== undefined) {
+    if (!mongoose.isValidObjectId(doctorParam)) {
+      throw httpError(400, 'Invalid doctor id');
+    }
+    filter.doctor = new mongoose.Types.ObjectId(doctorParam);
+  }
+
+  const date = parseSlotQueryDate(req.query.date);
+  if (date) {
+    filter.date = date;
+  }
+
+  const modeRaw = getQueryString(
+    req.query.consultationMode ?? req.query.mode,
+  );
+  if (modeRaw !== undefined) {
+    const mode = normalizeConsultationMode(modeRaw);
+    if (!mode) {
+      throw httpError(400, 'Invalid consultation mode');
+    }
+    filter.consultationMode = mode;
+  }
+
+  if (req.query.status !== undefined) {
+    if (!isSlotStatus(req.query.status)) {
+      throw httpError(400, 'Invalid slot status');
+    }
+    filter.status = req.query.status;
+  }
+
+  return filter;
+}
+
+async function listSlots(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
   try {
-    const filter: Record<string, unknown> = {};
-    const { doctor, date, status } = req.query;
+    const filter = buildSlotListFilter(req);
 
-    if (doctor !== undefined) {
-      if (typeof doctor !== 'string' || !mongoose.isValidObjectId(doctor)) {
-        next(httpError(400, 'Invalid doctor id'));
-        return;
-      }
-      filter.doctor = new mongoose.Types.ObjectId(doctor);
-    }
-
-    if (date !== undefined) {
-      if (typeof date !== 'string' || Number.isNaN(Date.parse(date))) {
-        next(httpError(400, 'Invalid date'));
-        return;
-      }
-      filter.date = new Date(date);
-    }
-
-    if (status !== undefined) {
-      if (!isSlotStatus(status)) {
-        next(httpError(400, 'Invalid slot status'));
-        return;
-      }
-      filter.status = status;
+    if (req.user!.role === 'patient') {
+      filter.status = 'available';
     }
 
     const slots = await AppointmentSlotModel.find(filter)
+      .populate({
+        path: 'doctor',
+        populate: { path: 'user', select: 'name image' },
+      })
       .sort({ date: 1, startTime: 1 })
       .limit(200)
       .lean();
 
-    res.status(200).json({ success: true, slots });
+    res.status(200).json({
+      success: true,
+      count: slots.length,
+      slots: slots.map((slot) =>
+        serializeSlot(slot as unknown as Record<string, unknown>),
+      ),
+    });
   } catch (error) {
     next(error);
   }
-});
+}
 
-slotsRouter.post(
-  '/',
-  requireRole('operator', 'admin'),
-  async (req, res, next) => {
-    try {
-      const body = (req.body ?? {}) as Record<string, unknown>;
-      const { doctor, date, startTime, endTime, status } = body;
+async function listMySlots(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctor = await getSessionDoctorProfile(req);
+    const filter = buildSlotListFilter(req);
+    filter.doctor = doctor._id as mongoose.Types.ObjectId;
 
-      if (
-        typeof doctor !== 'string' ||
-        !mongoose.isValidObjectId(doctor)
-      ) {
-        next(httpError(400, 'Invalid doctor id'));
-        return;
-      }
+    const slots = await AppointmentSlotModel.find(filter)
+      .populate({
+        path: 'doctor',
+        populate: { path: 'user', select: 'name image' },
+      })
+      .sort({ date: 1, startTime: 1 })
+      .limit(200)
+      .lean();
 
-      if (typeof date !== 'string' || Number.isNaN(Date.parse(date))) {
-        next(httpError(400, 'Invalid date'));
-        return;
-      }
+    res.status(200).json({
+      success: true,
+      count: slots.length,
+      slots: slots.map((slot) =>
+        serializeSlot(slot as unknown as Record<string, unknown>),
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
 
-      if (
-        typeof startTime !== 'string' ||
-        typeof endTime !== 'string' ||
-        !TIME_PATTERN.test(startTime) ||
-        !TIME_PATTERN.test(endTime) ||
-        endTime <= startTime
-      ) {
+async function createSlot(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctor = await getSessionDoctorProfile(req);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const date = body.date as Date;
+    const startTime = body.startTime as string;
+    const endTime = body.endTime as string;
+
+    if (endTime <= startTime) {
+      next(httpError(400, 'endTime must be later than startTime'));
+      return;
+    }
+
+    const consultationFee =
+      typeof body.consultationFee === 'number'
+        ? body.consultationFee
+        : Number(doctor.consultationFee ?? 0);
+    const consultationMode = (
+      typeof body.consultationMode === 'string'
+        ? body.consultationMode
+        : 'in_person'
+    ) as 'in_person' | 'online';
+    const status: SlotStatus = isSlotStatus(body.status)
+      ? body.status
+      : 'available';
+
+    if (status !== 'cancelled') {
+      const conflict = await hasSlotOverlap({
+        doctorId: doctor._id,
+        date,
+        startTime,
+        endTime,
+      });
+      if (conflict) {
         next(
-          httpError(400, 'startTime and endTime must be valid HH:mm times'),
+          httpError(
+            409,
+            'Slot overlaps with an existing slot for this doctor',
+          ),
         );
         return;
       }
+    }
 
-      let slotStatus: SlotStatus | undefined;
-      if (status !== undefined) {
-        if (!isSlotStatus(status)) {
-          next(httpError(400, 'Invalid slot status'));
-          return;
-        }
-        slotStatus = status;
-      }
+    const slot = await AppointmentSlotModel.create({
+      doctor: new mongoose.Types.ObjectId(String(doctor._id)),
+      date,
+      startTime,
+      endTime,
+      consultationFee,
+      consultationMode,
+      status,
+    } as unknown as Partial<AppointmentSlot>);
 
-      const slot = await AppointmentSlotModel.create({
-        doctor: new mongoose.Types.ObjectId(doctor),
-        date: new Date(date),
-        startTime,
-        endTime,
-        ...(slotStatus ? { status: slotStatus } : {}),
+    const populated = await findPopulatedSlotById(String(slot._id));
+
+    res.status(201).json({
+      success: true,
+      message: 'Slot created successfully',
+      slot: serializeSlot(populated as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      next(
+        httpError(409, 'A slot with this start time already exists'),
+      );
+      return;
+    }
+    next(error);
+  }
+}
+
+async function getSlotById(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid slot id'));
+      return;
+    }
+
+    const slot = await findPopulatedSlotById(id);
+    if (!slot) {
+      next(httpError(404, 'Slot not found'));
+      return;
+    }
+
+    if (req.user!.role === 'patient' && slot.status !== 'available') {
+      next(httpError(404, 'Slot not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      slot: serializeSlot(slot as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function loadSlot(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid slot id'));
+      return;
+    }
+
+    const slot = await AppointmentSlotModel.findById(id).lean();
+    if (!slot) {
+      next(httpError(404, 'Slot not found'));
+      return;
+    }
+
+    res.locals.slot = slot;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function requireSlotOwnerOrAdmin(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    if (!req.user) {
+      next(httpError(401, 'Authentication required'));
+      return;
+    }
+
+    const slot = res.locals.slot as { doctor?: unknown } | undefined;
+    if (!slot) {
+      next(httpError(404, 'Slot not found'));
+      return;
+    }
+
+    if (req.user.role === 'admin') {
+      next();
+      return;
+    }
+
+    const doctor = await getSessionDoctorProfile(req);
+    if (String(slot.doctor) !== String(doctor._id)) {
+      next(httpError(403, 'You can only manage your own slots'));
+      return;
+    }
+
+    res.locals.sessionDoctor = doctor;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function updateSlot(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const rawId = req.params.id;
+    if (typeof rawId !== 'string' || !mongoose.isValidObjectId(rawId)) {
+      next(httpError(400, 'Invalid slot id'));
+      return;
+    }
+    const id = rawId;
+    const existing = res.locals.slot as Record<string, unknown>;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+
+    const finalDate =
+      body.date !== undefined ? (body.date as Date) : (existing.date as Date);
+    const finalStart =
+      body.startTime !== undefined
+        ? (body.startTime as string)
+        : (existing.startTime as string);
+    const finalEnd =
+      body.endTime !== undefined
+        ? (body.endTime as string)
+        : (existing.endTime as string);
+    const finalStatus =
+      body.status !== undefined
+        ? (body.status as string)
+        : typeof existing.status === 'string'
+          ? existing.status
+          : 'available';
+
+    if (finalEnd <= finalStart) {
+      next(httpError(400, 'endTime must be later than startTime'));
+      return;
+    }
+
+    const updates: Record<string, unknown> = {};
+    if (body.date !== undefined) updates.date = finalDate;
+    if (body.startTime !== undefined) updates.startTime = finalStart;
+    if (body.endTime !== undefined) updates.endTime = finalEnd;
+    if (body.consultationFee !== undefined) {
+      updates.consultationFee = body.consultationFee;
+    }
+    if (body.consultationMode !== undefined) {
+      updates.consultationMode = body.consultationMode;
+    }
+    if (body.status !== undefined) updates.status = finalStatus;
+
+    if (Object.keys(updates).length === 0) {
+      next(httpError(400, 'No valid fields to update'));
+      return;
+    }
+
+    if (finalStatus !== 'cancelled') {
+      const conflict = await hasSlotOverlap({
+        doctorId: existing.doctor,
+        date: finalDate,
+        startTime: finalStart,
+        endTime: finalEnd,
+        excludeSlotId: id,
       });
 
-      res.status(201).json({ success: true, slot: slot.toObject() });
-    } catch (error) {
-      next(error);
+      if (conflict) {
+        next(
+          httpError(
+            409,
+            'Slot overlaps with an existing slot for this doctor',
+          ),
+        );
+        return;
+      }
     }
-  },
-);
 
+    const slot = await AppointmentSlotModel.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    )
+      .populate({
+        path: 'doctor',
+        populate: { path: 'user', select: 'name image' },
+      })
+      .lean();
+
+    if (!slot) {
+      next(httpError(404, 'Slot not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Slot updated successfully',
+      slot: serializeSlot(slot as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    if (isDuplicateKeyError(error)) {
+      next(
+        httpError(409, 'A slot with this start time already exists'),
+      );
+      return;
+    }
+    next(error);
+  }
+}
+
+async function deleteSlot(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    const slot = await AppointmentSlotModel.findByIdAndDelete(id).lean();
+    if (!slot) {
+      next(httpError(404, 'Slot not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Slot deleted successfully',
+      slot: serializeSlot(slot as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const slotsRouter = express.Router();
+
+slotsRouter.use(requireAuth);
+slotsRouter.get('/', listSlots);
+slotsRouter.get(
+  '/me',
+  requireRole('operator', 'admin'),
+  listMySlots,
+);
+slotsRouter.post(
+  '/',
+  requireRole('operator', 'admin'),
+  validate({ body: slotCreateSchema }),
+  createSlot,
+);
+slotsRouter.get('/:id', getSlotById);
 slotsRouter.patch(
   '/:id',
   requireRole('operator', 'admin'),
-  async (req, res, next) => {
-    try {
-      const id = req.params.id;
-      if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
-        next(httpError(400, 'Invalid slot id'));
-        return;
-      }
-
-      const body = (req.body ?? {}) as Record<string, unknown>;
-      const updates: Record<string, unknown> = {};
-
-      if (body.doctor !== undefined) {
-        if (
-          typeof body.doctor !== 'string' ||
-          !mongoose.isValidObjectId(body.doctor)
-        ) {
-          next(httpError(400, 'Invalid doctor id'));
-          return;
-        }
-        updates.doctor = new mongoose.Types.ObjectId(body.doctor);
-      }
-
-      if (body.date !== undefined) {
-        if (
-          typeof body.date !== 'string' ||
-          Number.isNaN(Date.parse(body.date))
-        ) {
-          next(httpError(400, 'Invalid date'));
-          return;
-        }
-        updates.date = new Date(body.date);
-      }
-
-      if (body.startTime !== undefined) {
-        if (
-          typeof body.startTime !== 'string' ||
-          !TIME_PATTERN.test(body.startTime)
-        ) {
-          next(httpError(400, 'startTime must use HH:mm format'));
-          return;
-        }
-        updates.startTime = body.startTime;
-      }
-
-      if (body.endTime !== undefined) {
-        if (
-          typeof body.endTime !== 'string' ||
-          !TIME_PATTERN.test(body.endTime)
-        ) {
-          next(httpError(400, 'endTime must use HH:mm format'));
-          return;
-        }
-        updates.endTime = body.endTime;
-      }
-
-      if (body.status !== undefined) {
-        if (!isSlotStatus(body.status)) {
-          next(httpError(400, 'Invalid slot status'));
-          return;
-        }
-        updates.status = body.status;
-      }
-
-      if (Object.keys(updates).length === 0) {
-        next(httpError(400, 'No valid fields to update'));
-        return;
-      }
-
-      const slot = await AppointmentSlotModel.findByIdAndUpdate(
-        id,
-        { $set: updates },
-        { new: true, runValidators: true },
-      ).lean();
-
-      if (!slot) {
-        next(httpError(404, 'Slot not found'));
-        return;
-      }
-
-      res.status(200).json({ success: true, slot });
-    } catch (error) {
-      next(error);
-    }
-  },
+  loadSlot,
+  requireSlotOwnerOrAdmin,
+  validate({ body: slotUpdateSchema }),
+  updateSlot,
 );
-
 slotsRouter.delete(
   '/:id',
   requireRole('operator', 'admin'),
-  async (req, res, next) => {
-    try {
-      const id = req.params.id;
-      if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
-        next(httpError(400, 'Invalid slot id'));
-        return;
-      }
-
-      const slot = await AppointmentSlotModel.findByIdAndDelete(id).lean();
-      if (!slot) {
-        next(httpError(404, 'Slot not found'));
-        return;
-      }
-
-      res.status(200).json({ success: true, slot });
-    } catch (error) {
-      next(error);
-    }
-  },
+  loadSlot,
+  requireSlotOwnerOrAdmin,
+  deleteSlot,
 );
 
 const profileImageUrlSchema = z
