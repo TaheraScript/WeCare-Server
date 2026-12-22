@@ -206,7 +206,11 @@ const doctorSchema = new Schema(
     },
     qualification: {
       type: String,
-      required: true,
+      trim: true,
+      maxlength: 200,
+    },
+    location: {
+      type: String,
       trim: true,
       maxlength: 200,
     },
@@ -231,12 +235,23 @@ const doctorSchema = new Schema(
       type: Boolean,
       default: true,
     },
+    verificationStatus: {
+      type: String,
+      enum: ['pending', 'verified', 'rejected'],
+      default: 'pending',
+    },
+    isFeatured: {
+      type: Boolean,
+      default: false,
+    },
   },
   { timestamps: true, collection: 'doctors' },
 );
 
 doctorSchema.index({ department: 1, isAvailable: 1 });
 doctorSchema.index({ specialization: 1 });
+doctorSchema.index({ location: 1 });
+doctorSchema.index({ verificationStatus: 1, isFeatured: 1 });
 
 type Doctor = InferSchemaType<typeof doctorSchema>;
 const DoctorModel = model<Doctor>('Doctor', doctorSchema);
@@ -1051,6 +1066,12 @@ interface ValidateSchemas {
   params?: ZodType;
 }
 
+function formatZodError(error: ZodError): string {
+  return error.issues
+    .map((issue) => `${issue.path.join('.') || 'value'}: ${issue.message}`)
+    .join('; ');
+}
+
 function validate(schemas: ValidateSchemas): RequestHandler {
   return (req: Request, _res: Response, next: NextFunction): void => {
     try {
@@ -1066,10 +1087,7 @@ function validate(schemas: ValidateSchemas): RequestHandler {
       next();
     } catch (error) {
       if (error instanceof ZodError) {
-        const details = error.issues
-          .map((issue) => `${issue.path.join('.') || 'value'}: ${issue.message}`)
-          .join('; ');
-        next(httpError(400, details));
+        next(httpError(400, formatZodError(error)));
         return;
       }
       next(error);
@@ -1845,9 +1863,1149 @@ profileRouter.post(
   uploadProfileImage,
 );
 
+const departmentCreateSchema = z
+  .object({
+    name: z.string().trim().min(2).max(100),
+    description: z.string().trim().max(1000).nullable().optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict();
+
+const departmentUpdateSchema = z
+  .object({
+    name: z.string().trim().min(2).max(100).optional(),
+    description: z.string().trim().max(1000).nullable().optional(),
+    isActive: z.boolean().optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one department field is required',
+  });
+
+const objectIdSchema = z
+  .string()
+  .trim()
+  .refine((value) => mongoose.isValidObjectId(value), 'Invalid id');
+
+const doctorProfileFields = {
+  department: objectIdSchema.optional(),
+  specialization: z.string().trim().min(2).max(100).optional(),
+  specialty: z.string().trim().min(2).max(100).optional(),
+  qualification: z.string().trim().max(200).nullable().optional(),
+  experienceYears: z.number().min(0).max(80).optional(),
+  experience: z.number().min(0).max(80).optional(),
+  consultationFee: z.number().min(0).optional(),
+  location: z.string().trim().max(200).nullable().optional(),
+  bio: z.string().trim().max(1000).nullable().optional(),
+  isAvailable: z.boolean().optional(),
+};
+
+const doctorProfileCreateSchema = z
+  .object({
+    ...doctorProfileFields,
+    department: objectIdSchema,
+    consultationFee: z.number().min(0),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      data.specialization !== undefined || data.specialty !== undefined,
+    { message: 'specialization or specialty is required' },
+  );
+
+const doctorProfileUpdateSchema = z
+  .object(doctorProfileFields)
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one doctor profile field is required',
+  });
+
+const doctorVerificationSchema = z
+  .object({
+    verificationStatus: z
+      .enum(['pending', 'verified', 'rejected'])
+      .optional(),
+    isVerified: z.boolean().optional(),
+    isFeatured: z.boolean().optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one verification field is required',
+  });
+
+const adminDoctorUpdateSchema = z
+  .object({
+    ...doctorProfileFields,
+    verificationStatus: z
+      .enum(['pending', 'verified', 'rejected'])
+      .optional(),
+    isVerified: z.boolean().optional(),
+    isFeatured: z.boolean().optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one doctor profile field is required',
+  });
+
+function validateDoctorUpdate(
+  req: Request,
+  _res: Response,
+  next: NextFunction,
+): void {
+  if (!req.user) {
+    next(httpError(401, 'Authentication required'));
+    return;
+  }
+
+  const schema =
+    req.user.role === 'admin'
+      ? adminDoctorUpdateSchema
+      : doctorProfileUpdateSchema;
+  const parsed = schema.safeParse(req.body ?? {});
+
+  if (!parsed.success) {
+    next(httpError(400, formatZodError(parsed.error)));
+    return;
+  }
+
+  req.body = parsed.data;
+  next();
+}
+
+function getQueryString(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim() : undefined;
+}
+
+function parseBooleanQuery(value: unknown, name: string): boolean | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === 'true' || value === '1') {
+    return true;
+  }
+  if (value === 'false' || value === '0') {
+    return false;
+  }
+  throw httpError(400, `Invalid ${name} query value`);
+}
+
+function parseLimitQuery(
+  value: unknown,
+  fallback: number,
+  max = 100,
+): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (typeof value !== 'string') {
+    throw httpError(400, 'Invalid limit');
+  }
+
+  const limit = Number(value);
+  if (!Number.isInteger(limit) || limit < 1 || limit > max) {
+    throw httpError(400, `limit must be an integer between 1 and ${max}`);
+  }
+  return limit;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isPopulatedRecord(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    'name' in value
+  );
+}
+
+function serializeDepartment(department: Record<string, unknown>) {
+  return {
+    id: String(department._id),
+    name: department.name ?? null,
+    description: department.description ?? null,
+    isActive: department.isActive ?? true,
+    createdAt: department.createdAt ?? null,
+    updatedAt: department.updatedAt ?? null,
+  };
+}
+
+function serializeDoctor(doctor: Record<string, unknown>) {
+  const populatedUser = isPopulatedRecord(doctor.user) ? doctor.user : null;
+  const populatedDepartment = isPopulatedRecord(doctor.department)
+    ? doctor.department
+    : null;
+  const verificationStatus =
+    typeof doctor.verificationStatus === 'string'
+      ? doctor.verificationStatus
+      : 'pending';
+
+  return {
+    id: String(doctor._id),
+    userId: populatedUser
+      ? String(populatedUser._id)
+      : doctor.user
+        ? String(doctor.user)
+        : null,
+    name: populatedUser?.name ?? null,
+    image: populatedUser?.image ?? null,
+    user: populatedUser
+      ? {
+          id: String(populatedUser._id),
+          name: populatedUser.name ?? null,
+          image: populatedUser.image ?? null,
+        }
+      : null,
+    department: populatedDepartment
+      ? {
+          id: String(populatedDepartment._id),
+          name: populatedDepartment.name ?? null,
+        }
+      : null,
+    departmentId: populatedDepartment
+      ? String(populatedDepartment._id)
+      : doctor.department
+        ? String(doctor.department)
+        : null,
+    specialization: doctor.specialization ?? null,
+    specialty: doctor.specialization ?? null,
+    qualification: doctor.qualification ?? null,
+    experienceYears: doctor.experienceYears ?? 0,
+    experience: doctor.experienceYears ?? 0,
+    consultationFee: doctor.consultationFee ?? 0,
+    location: doctor.location ?? null,
+    bio: doctor.bio ?? null,
+    isAvailable: doctor.isAvailable ?? true,
+    verificationStatus,
+    isVerified: verificationStatus === 'verified',
+    isFeatured: doctor.isFeatured ?? false,
+    createdAt: doctor.createdAt ?? null,
+    updatedAt: doctor.updatedAt ?? null,
+  };
+}
+
+async function assertActiveDepartment(
+  value: unknown,
+): Promise<mongoose.Types.ObjectId> {
+  if (typeof value !== 'string' || !mongoose.isValidObjectId(value)) {
+    throw httpError(400, 'Invalid department id');
+  }
+
+  const exists = await DepartmentModel.exists({
+    _id: value,
+    isActive: true,
+  });
+  if (!exists) {
+    throw httpError(400, 'Department not found or inactive');
+  }
+
+  return new mongoose.Types.ObjectId(value);
+}
+
+async function buildDoctorProfileUpdates(
+  body: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const updates: Record<string, unknown> = {};
+
+  if (body.department !== undefined) {
+    updates.department = await assertActiveDepartment(body.department);
+  }
+
+  const specialization =
+    body.specialization !== undefined ? body.specialization : body.specialty;
+  if (specialization !== undefined) {
+    updates.specialization = specialization;
+  }
+
+  if (body.qualification !== undefined) {
+    updates.qualification = body.qualification;
+  }
+
+  const experience =
+    body.experienceYears !== undefined ? body.experienceYears : body.experience;
+  if (experience !== undefined) {
+    updates.experienceYears = experience;
+  }
+
+  if (body.consultationFee !== undefined) {
+    updates.consultationFee = body.consultationFee;
+  }
+  if (body.location !== undefined) {
+    updates.location = body.location;
+  }
+  if (body.bio !== undefined) {
+    updates.bio = body.bio;
+  }
+  if (body.isAvailable !== undefined) {
+    updates.isAvailable = body.isAvailable;
+  }
+
+  return updates;
+}
+
+async function findPopulatedDoctorById(id: string) {
+  return DoctorModel.findById(id)
+    .populate('user', 'name image')
+    .populate('department', 'name description')
+    .lean();
+}
+
+async function findPopulatedDoctorByUserId(userId: string) {
+  return DoctorModel.findOne({ user: new mongoose.Types.ObjectId(userId) })
+    .populate('user', 'name image')
+    .populate('department', 'name description')
+    .lean();
+}
+
+function getDoctorIdParam(req: Request): string | null {
+  const id = req.params.id ?? req.params.doctorId;
+  return typeof id === 'string' && mongoose.isValidObjectId(id) ? id : null;
+}
+
+async function createDoctorProfileForUser(
+  userId: string,
+  body: Record<string, unknown>,
+) {
+  const updates = await buildDoctorProfileUpdates(body);
+
+  if (
+    updates.department === undefined ||
+    updates.specialization === undefined ||
+    updates.consultationFee === undefined
+  ) {
+    throw httpError(
+      400,
+      'department, specialization, and consultationFee are required',
+    );
+  }
+
+  const payload: Record<string, unknown> = {
+    user: new mongoose.Types.ObjectId(userId),
+    department: updates.department,
+    specialization: updates.specialization,
+    experienceYears: updates.experienceYears ?? 0,
+    consultationFee: updates.consultationFee,
+    isAvailable: updates.isAvailable ?? true,
+    verificationStatus: 'pending',
+    isFeatured: false,
+  };
+
+  if (updates.qualification !== undefined) {
+    payload.qualification = updates.qualification;
+  }
+  if (updates.location !== undefined) {
+    payload.location = updates.location;
+  }
+  if (updates.bio !== undefined) {
+    payload.bio = updates.bio;
+  }
+
+  const doctor = await DoctorModel.create(
+    payload as unknown as Partial<Doctor>,
+  );
+  return findPopulatedDoctorById(String(doctor._id));
+}
+
+async function updateDoctorProfileRecord(
+  doctorId: string,
+  existing: Record<string, unknown>,
+  body: Record<string, unknown>,
+  isAdmin: boolean,
+) {
+  const updates = await buildDoctorProfileUpdates(body);
+
+  if (isAdmin) {
+    if (body.verificationStatus !== undefined) {
+      updates.verificationStatus = body.verificationStatus;
+    } else if (typeof body.isVerified === 'boolean') {
+      updates.verificationStatus = body.isVerified ? 'verified' : 'pending';
+    }
+
+    if (body.isFeatured !== undefined) {
+      updates.isFeatured = body.isFeatured;
+    }
+
+    const finalStatus = String(
+      updates.verificationStatus ??
+        existing.verificationStatus ??
+        'pending',
+    );
+    if (updates.isFeatured === true && finalStatus !== 'verified') {
+      throw httpError(400, 'Only verified doctors can be featured');
+    }
+  }
+
+  if (Object.keys(updates).length === 0) {
+    throw httpError(400, 'No valid doctor profile fields to update');
+  }
+
+  const doctor = await DoctorModel.findByIdAndUpdate(
+    doctorId,
+    { $set: updates },
+    { returnDocument: 'after', runValidators: true },
+  )
+    .populate('user', 'name image')
+    .populate('department', 'name description')
+    .lean();
+
+  if (!doctor) {
+    throw httpError(404, 'Doctor profile not found');
+  }
+
+  return doctor;
+}
+
+async function listDoctors(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const filter: mongoose.QueryFilter<Doctor> = {};
+
+    const department = getQueryString(
+      req.query.department ?? req.query.departmentId,
+    );
+    if (department !== undefined) {
+      if (!mongoose.isValidObjectId(department)) {
+        next(httpError(400, 'Invalid department id'));
+        return;
+      }
+      filter.department = new mongoose.Types.ObjectId(department);
+    }
+
+    const specialty = getQueryString(
+      req.query.specialty ?? req.query.specialization,
+    );
+    if (specialty) {
+      filter.specialization = {
+        $regex: escapeRegExp(specialty),
+        $options: 'i',
+      };
+    }
+
+    const location = getQueryString(req.query.location);
+    if (location) {
+      filter.location = {
+        $regex: escapeRegExp(location),
+        $options: 'i',
+      };
+    }
+
+    const search = getQueryString(req.query.search);
+    if (search) {
+      const pattern = {
+        $regex: escapeRegExp(search),
+        $options: 'i',
+      };
+      filter.$or = [
+        { specialization: pattern },
+        { location: pattern },
+        { bio: pattern },
+      ];
+    }
+
+    const verified = parseBooleanQuery(req.query.verified, 'verified');
+    if (verified === true) {
+      filter.verificationStatus = 'verified';
+    } else if (verified === false) {
+      filter.verificationStatus = { $ne: 'verified' };
+    }
+
+    const featured = parseBooleanQuery(req.query.featured, 'featured');
+    if (featured === true) {
+      filter.isFeatured = true;
+      filter.verificationStatus = 'verified';
+    } else if (featured === false) {
+      filter.isFeatured = false;
+    }
+
+    const available = parseBooleanQuery(
+      req.query.available ?? req.query.isAvailable,
+      'available',
+    );
+    if (available !== undefined) {
+      filter.isAvailable = available;
+    }
+
+    const limit = parseLimitQuery(req.query.limit, 100);
+
+    const doctors = await DoctorModel.find(filter)
+      .populate('user', 'name image')
+      .populate('department', 'name description')
+      .sort({ isFeatured: -1, createdAt: -1 })
+      .limit(limit)
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: doctors.length,
+      doctors: doctors.map((doctor) =>
+        serializeDoctor(doctor as unknown as Record<string, unknown>),
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function listFeaturedDoctors(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const limit = parseLimitQuery(req.query.limit, 12);
+
+    const doctors = await DoctorModel.find({
+      verificationStatus: 'verified',
+    })
+      .populate('user', 'name image')
+      .populate('department', 'name description')
+      .sort({ isFeatured: -1, createdAt: -1 })
+      .limit(limit)
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: doctors.length,
+      doctors: doctors.map((doctor) =>
+        serializeDoctor(doctor as unknown as Record<string, unknown>),
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getDoctorById(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid doctor id'));
+      return;
+    }
+
+    let doctor = await findPopulatedDoctorById(id);
+    if (!doctor) {
+      doctor = await findPopulatedDoctorByUserId(id);
+    }
+
+    if (!doctor) {
+      next(httpError(404, 'Doctor profile not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      doctor: serializeDoctor(doctor as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getMyDoctorProfile(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctor = await findPopulatedDoctorByUserId(req.user!.id);
+    if (!doctor) {
+      next(httpError(404, 'Doctor profile not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      doctor: serializeDoctor(doctor as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function createMyDoctorProfile(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const existing = await DoctorModel.exists({
+      user: new mongoose.Types.ObjectId(req.user!.id),
+    });
+    if (existing) {
+      next(httpError(409, 'Doctor profile already exists'));
+      return;
+    }
+
+    const doctor = await createDoctorProfileForUser(
+      req.user!.id,
+      req.body as Record<string, unknown>,
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Doctor profile created successfully',
+      doctor: serializeDoctor(doctor as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function updateMyDoctorProfile(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const existing = await DoctorModel.findOne({
+      user: new mongoose.Types.ObjectId(req.user!.id),
+    }).lean();
+    if (!existing) {
+      next(httpError(404, 'Doctor profile not found'));
+      return;
+    }
+
+    const doctor = await updateDoctorProfileRecord(
+      String(existing._id),
+      existing as unknown as Record<string, unknown>,
+      req.body as Record<string, unknown>,
+      false,
+    );
+
+    res.status(200).json({
+      success: true,
+      message: 'Doctor profile updated successfully',
+      doctor: serializeDoctor(doctor as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function upsertMyDoctorProfile(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const userId = new mongoose.Types.ObjectId(req.user!.id);
+    const existing = await DoctorModel.findOne({ user: userId }).lean();
+
+    if (!existing) {
+      const doctor = await createDoctorProfileForUser(
+        req.user!.id,
+        req.body as Record<string, unknown>,
+      );
+      res.status(201).json({
+        success: true,
+        message: 'Doctor profile created successfully',
+        doctor: serializeDoctor(doctor as unknown as Record<string, unknown>),
+      });
+      return;
+    }
+
+    const doctor = await updateDoctorProfileRecord(
+      String(existing._id),
+      existing as unknown as Record<string, unknown>,
+      req.body as Record<string, unknown>,
+      false,
+    );
+
+    res.status(200).json({
+      success: true,
+      message: 'Doctor profile updated successfully',
+      doctor: serializeDoctor(doctor as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function loadDoctor(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = getDoctorIdParam(req);
+    if (!id) {
+      next(httpError(400, 'Invalid doctor id'));
+      return;
+    }
+
+    const doctor = await DoctorModel.findById(id).lean();
+    if (!doctor) {
+      next(httpError(404, 'Doctor profile not found'));
+      return;
+    }
+
+    res.locals.doctor = doctor;
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+function requireDoctorOwnerOrAdmin(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (!req.user) {
+    next(httpError(401, 'Authentication required'));
+    return;
+  }
+
+  if (req.user.role === 'admin') {
+    next();
+    return;
+  }
+
+  const doctor = res.locals.doctor as { user?: unknown } | undefined;
+  if (!doctor) {
+    next(httpError(404, 'Doctor profile not found'));
+    return;
+  }
+
+  if (
+    req.user.role === 'operator' &&
+    String(doctor.user) === req.user.id
+  ) {
+    next();
+    return;
+  }
+
+  next(httpError(403, 'You do not have permission to manage this doctor profile'));
+}
+
+async function updateDoctorProfile(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctorId = getDoctorIdParam(req);
+    if (!doctorId) {
+      next(httpError(400, 'Invalid doctor id'));
+      return;
+    }
+
+    const existing =
+      (res.locals.doctor as Record<string, unknown> | undefined) ??
+      (await DoctorModel.findById(doctorId).lean());
+
+    if (!existing) {
+      next(httpError(404, 'Doctor profile not found'));
+      return;
+    }
+
+    const doctor = await updateDoctorProfileRecord(
+      doctorId,
+      existing as Record<string, unknown>,
+      req.body as Record<string, unknown>,
+      req.user!.role === 'admin',
+    );
+
+    res.status(200).json({
+      success: true,
+      message: 'Doctor profile updated successfully',
+      doctor: serializeDoctor(doctor as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function verifyDoctor(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const doctorId = getDoctorIdParam(req);
+    if (!doctorId) {
+      next(httpError(400, 'Invalid doctor id'));
+      return;
+    }
+
+    const existing = await DoctorModel.findById(doctorId).lean();
+    if (!existing) {
+      next(httpError(404, 'Doctor profile not found'));
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const updates: Record<string, unknown> = {};
+    let nextStatus: string =
+      typeof existing.verificationStatus === 'string'
+        ? existing.verificationStatus
+        : 'pending';
+
+    if (body.verificationStatus !== undefined) {
+      nextStatus = body.verificationStatus as string;
+      updates.verificationStatus = nextStatus;
+    } else if (typeof body.isVerified === 'boolean') {
+      nextStatus = body.isVerified ? 'verified' : 'pending';
+      updates.verificationStatus = nextStatus;
+    }
+
+    if (body.isFeatured !== undefined) {
+      updates.isFeatured = body.isFeatured;
+    }
+
+    if (updates.isFeatured === true && nextStatus !== 'verified') {
+      next(httpError(400, 'Only verified doctors can be featured'));
+      return;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      next(httpError(400, 'No valid verification fields to update'));
+      return;
+    }
+
+    const doctor = await DoctorModel.findByIdAndUpdate(
+      doctorId,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    )
+      .populate('user', 'name image')
+      .populate('department', 'name description')
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      message: 'Doctor verification updated successfully',
+      doctor: serializeDoctor(doctor as unknown as Record<string, unknown>),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function listDepartments(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const departments = await DepartmentModel.find({ isActive: true })
+      .sort({ name: 1 })
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: departments.length,
+      departments: departments.map((department) =>
+        serializeDepartment(department as unknown as Record<string, unknown>),
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function listAllDepartments(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const departments = await DepartmentModel.find({})
+      .sort({ name: 1 })
+      .lean();
+
+    res.status(200).json({
+      success: true,
+      count: departments.length,
+      departments: departments.map((department) =>
+        serializeDepartment(department as unknown as Record<string, unknown>),
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function getDepartment(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid department id'));
+      return;
+    }
+
+    const department = await DepartmentModel.findOne({
+      _id: id,
+      isActive: true,
+    }).lean();
+
+    if (!department) {
+      next(httpError(404, 'Department not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      department: serializeDepartment(
+        department as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function createDepartment(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const name = String(body.name);
+
+    const existing = await DepartmentModel.exists({ name });
+    if (existing) {
+      next(httpError(409, 'Department name already exists'));
+      return;
+    }
+
+    const payload: Record<string, unknown> = { name };
+    if (body.description !== undefined) {
+      payload.description = body.description;
+    }
+    if (body.isActive !== undefined) {
+      payload.isActive = body.isActive;
+    }
+
+    const department = await DepartmentModel.create(
+      payload as unknown as Partial<Department>,
+    );
+
+    res.status(201).json({
+      success: true,
+      message: 'Department created successfully',
+      department: serializeDepartment(
+        department.toObject() as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function updateDepartment(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid department id'));
+      return;
+    }
+
+    const existing = await DepartmentModel.findById(id).lean();
+    if (!existing) {
+      next(httpError(404, 'Department not found'));
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const updates: Record<string, unknown> = {};
+
+    if (body.name !== undefined) {
+      if (body.name !== existing.name) {
+        const duplicate = await DepartmentModel.exists({
+          name: body.name,
+          _id: { $ne: id },
+        });
+        if (duplicate) {
+          next(httpError(409, 'Department name already exists'));
+          return;
+        }
+      }
+      updates.name = body.name;
+    }
+    if (body.description !== undefined) {
+      updates.description = body.description;
+    }
+    if (body.isActive !== undefined) {
+      updates.isActive = body.isActive;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      next(httpError(400, 'No valid department fields to update'));
+      return;
+    }
+
+    const department = await DepartmentModel.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      { returnDocument: 'after', runValidators: true },
+    ).lean();
+
+    res.status(200).json({
+      success: true,
+      message: 'Department updated successfully',
+      department: serializeDepartment(
+        department as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+async function deleteDepartment(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !mongoose.isValidObjectId(id)) {
+      next(httpError(400, 'Invalid department id'));
+      return;
+    }
+
+    const department = await DepartmentModel.findByIdAndDelete(id).lean();
+    if (!department) {
+      next(httpError(404, 'Department not found'));
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: 'Department deleted successfully',
+      department: serializeDepartment(
+        department as unknown as Record<string, unknown>,
+      ),
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const doctorsRouter = express.Router();
+
+doctorsRouter.get('/', listDoctors);
+doctorsRouter.get('/featured', listFeaturedDoctors);
+doctorsRouter.get(
+  '/me',
+  requireAuth,
+  requireRole('operator', 'admin'),
+  getMyDoctorProfile,
+);
+doctorsRouter.post(
+  '/me',
+  requireAuth,
+  requireRole('operator'),
+  validate({ body: doctorProfileCreateSchema }),
+  createMyDoctorProfile,
+);
+doctorsRouter.patch(
+  '/me',
+  requireAuth,
+  requireRole('operator'),
+  validate({ body: doctorProfileUpdateSchema }),
+  updateMyDoctorProfile,
+);
+doctorsRouter.put(
+  '/me',
+  requireAuth,
+  requireRole('operator'),
+  validate({ body: doctorProfileUpdateSchema }),
+  upsertMyDoctorProfile,
+);
+doctorsRouter.patch(
+  '/:id/verify',
+  requireAuth,
+  requireRole('admin'),
+  validate({ body: doctorVerificationSchema }),
+  verifyDoctor,
+);
+doctorsRouter.get('/:id', getDoctorById);
+doctorsRouter.patch(
+  '/:id',
+  requireAuth,
+  loadDoctor,
+  requireDoctorOwnerOrAdmin,
+  validateDoctorUpdate,
+  updateDoctorProfile,
+);
+
+const departmentsRouter = express.Router();
+
+departmentsRouter.get('/', listDepartments);
+departmentsRouter.post(
+  '/',
+  requireAuth,
+  requireRole('admin'),
+  validate({ body: departmentCreateSchema }),
+  createDepartment,
+);
+departmentsRouter.get('/:id', getDepartment);
+departmentsRouter.patch(
+  '/:id',
+  requireAuth,
+  requireRole('admin'),
+  validate({ body: departmentUpdateSchema }),
+  updateDepartment,
+);
+departmentsRouter.delete(
+  '/:id',
+  requireAuth,
+  requireRole('admin'),
+  deleteDepartment,
+);
+
 const adminRouter = express.Router();
 
 adminRouter.use(requireAuth, requireRole('admin'));
+adminRouter.get('/departments', listAllDepartments);
+adminRouter.post(
+  '/departments',
+  validate({ body: departmentCreateSchema }),
+  createDepartment,
+);
+adminRouter.patch(
+  '/departments/:id',
+  validate({ body: departmentUpdateSchema }),
+  updateDepartment,
+);
+adminRouter.delete('/departments/:id', deleteDepartment);
+adminRouter.get('/doctors', listDoctors);
+adminRouter.patch(
+  '/doctors/:doctorId',
+  validateDoctorUpdate,
+  updateDoctorProfile,
+);
+adminRouter.patch(
+  '/doctors/:doctorId/verify',
+  validate({ body: doctorVerificationSchema }),
+  verifyDoctor,
+);
+adminRouter.patch(
+  '/doctors/:doctorId/verification',
+  validate({ body: doctorVerificationSchema }),
+  verifyDoctor,
+);
 adminRouter.get('/users/:userId/profile', getProfile);
 adminRouter.patch(
   '/users/:userId/profile',
@@ -1881,6 +3039,9 @@ const apiRouter = express.Router();
 apiRouter.use('/health', healthRouter);
 apiRouter.use('/auth', authRouter);
 apiRouter.use('/profile', profileRouter);
+apiRouter.use('/doctors', doctorsRouter);
+apiRouter.use('/specialists', doctorsRouter);
+apiRouter.use('/departments', departmentsRouter);
 
 function createApp(): Application {
   const app = express();
@@ -1917,6 +3078,9 @@ function createApp(): Application {
 
   app.use('/api/appointments', appointmentsRouter);
   app.use('/api/slots', slotsRouter);
+  app.use('/api/doctors', doctorsRouter);
+  app.use('/api/specialists', doctorsRouter);
+  app.use('/api/departments', departmentsRouter);
   app.use('/api/admin', adminRouter);
   app.use('/api/v1', apiRouter);
 
