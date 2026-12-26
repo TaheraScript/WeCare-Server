@@ -204,15 +204,14 @@ npm start
 
 ## 🔑 Demo Credentials
 
-Use these demo accounts to test the API and role-based functionality.
+Seeded in the WeCare-Server database for the assignment:
 
 | Role | Email | Password |
-|---|---|---|
-| Admin | [Admin Email] | [Admin Password] |
-| Doctor / Operator | [Doctor Email] | [Doctor Password] |
-| Patient | [Patient Email] | [Patient Password] |
+| --- | --- | --- |
+| Admin | `admin1@gmail.com` | `Ab123456` |
+| Doctor / Operator | `operator1@gmail.com` | `Ab123456` |
+| Patient | `patient1@gmail.com` | `Ab123456` |
 
-*Replace placeholders with dedicated demo credentials. Do not publish private production credentials.*
 
 ## 🔗 API Endpoints
 
