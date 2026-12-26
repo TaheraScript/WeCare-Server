@@ -11,13 +11,442 @@ The entire server implementation is intentionally kept in the root `index.ts` fi
 - **Production frontend:** `https://we-care-gamma-bay.vercel.app`
 - **Production CORS origin configured for:** `https://we-care-gamma-bay.vercel.app`
 
+
+# 🏥 WeCare — Server
+
+**Backend API for WeCare — A Next-Gen Telehealth & Specialist Care Booking Platform**
+
+WeCare Server is the backend application responsible for managing authentication, user roles, specialist profiles, appointment scheduling, patient records, payments, AI health assistant requests, and administrative operations.
+
+It provides secure RESTful APIs for the WeCare client application and uses MongoDB Atlas for data storage.
+
+## 🌐 Live Server
+
+- **Live API:** [https://we-care-gamma-bay.vercel.app/]
+- 💻 **Client Repo:** [https://github.com/TaheraScript/WeCare](https://github.com/TaheraScript/WeCare)
+- ⚙️ **Server Repo:** [https://github.com/TaheraScript/WeCare-Server](https://github.com/TaheraScript/WeCare-Server)
+
+## ✨ Key Features
+
+### 🔐 Authentication & Authorization
+
+- User registration and login.
+- Google authentication integration.
+- JWT-based API authentication and verification.
+- Role-based access control.
+- Separate permissions for Patients, Doctors/Operators, and Administrators.
+- Protected API endpoints.
+- Admin accounts cannot be created through public registration.
+
+### 👥 User Management
+
+- Create and manage user accounts.
+- Retrieve user profiles.
+- Update personal information.
+- Manage profile images.
+- Update user roles through authorized admin operations.
+- Suspend and reactivate accounts.
+
+### 🩺 Doctor & Department Management
+
+- Create and manage specialist profiles.
+- Retrieve specialist information.
+- Manage medical departments.
+- Doctor verification and approval.
+- Search specialists by department, location, and consultation fee.
+- Sorting and server-side pagination.
+
+### 📅 Appointment & Slot Management
+
+- Create, update, and remove consultation slots.
+- Retrieve available slots.
+- Prevent duplicate consultation slots.
+- Book appointments.
+- Prevent double booking.
+- Manage appointment status.
+- Retrieve patient appointments.
+- Manage doctor appointment queues.
+
+### 📋 Patient Medical Records
+
+- Access authorized patient medical information.
+- Manage consultation notes.
+- Create and manage digital prescriptions.
+- Track consultation progress.
+
+### 💳 Payment Integration
+
+- Stripe Checkout Session creation.
+- Server-side payment verification.
+- Stripe webhook signature verification.
+- Payment history management.
+- Transaction records.
+- Appointment confirmation based on verified payment status.
+
+### 📊 Operator Analytics
+
+- Calculate total revenue.
+- Generate monthly appointment statistics.
+- Calculate average patient ratings per doctor.
+- Use MongoDB aggregation pipelines for analytics.
+
+### 🛡️ Admin Management
+
+- Manage users and roles.
+- Review doctor applications.
+- Approve or reject doctor verification requests.
+- Manage doctor verification status.
+- Monitor appointments.
+- View revenue and platform statistics.
+- Audit payment transactions.
+
+### 🤖 AI Health Assistant
+
+- Receive symptom-related requests.
+- Generate preliminary health guidance.
+- Suggest relevant medical departments or specialists.
+- Integrate with an AI SDK through server-side API requests.
+- Keep AI credentials secure on the backend.
+
+### 🎯 Additional Features
+
+- Contact and support ticket management.
+- Saved specialists.
+- Consultation invoice data.
+- Centralized error handling.
+- Request validation.
+- API security and authorization.
+
+## 🛠️ Technology Stack
+
+| Category | Technologies |
+|---|---|
+| Runtime | Node.js |
+| Backend Framework | Express.js |
+| Language | TypeScript |
+| Database | MongoDB Atlas |
+| Authentication | Better Auth / JWT verification |
+| Payment Gateway | Stripe Payment API |
+| AI Integration | Gemini / Vercel AI SDK / OpenAI / Anthropic |
+| API Architecture | RESTful API |
+| Deployment | Vercel |
+
+## 📦 Dependencies
+
+Main dependencies may include:
+
+- `express`
+- `typescript`
+- `tsx`
+- `mongodb` or `mongoose`
+- `better-auth`
+- `jsonwebtoken` or the JWT verification package used by the authentication configuration
+- `stripe`
+- `cors`
+- `dotenv`
+- `zod`
+- `bcrypt` or the password-hashing implementation used by the authentication library
+
+Additional packages may be included according to the actual implementation.
+
+## 🚀 Installation & Setup
+
+### 1️⃣ Clone the Repository
+
+```bash
+git clone YOUR_SERVER_REPOSITORY_URL
+```
+
+### 2️⃣ Navigate to the Project Directory
+
+```bash
+cd WeCare-Server
+```
+
+### 3️⃣ Install Dependencies
+
+```bash
+npm install
+```
+
+### 4️⃣ Configure Environment Variables
+
+Create a `.env` file in the project root.
+
+```env
+PORT=5000
+NODE_ENV=development
+
+MONGODB_URI=YOUR_MONGODB_ATLAS_CONNECTION_STRING
+DATABASE_NAME=wecare
+
+CLIENT_URL=http://localhost:3000
+
+STRIPE_SECRET_KEY=YOUR_STRIPE_SECRET_KEY
+STRIPE_WEBHOOK_SECRET=YOUR_STRIPE_WEBHOOK_SECRET
+
+AI_API_KEY=YOUR_AI_PROVIDER_API_KEY
+```
+
+Add the actual Better Auth and JWT verification configuration required by your implementation, such as the appropriate secret, issuer, audience, or JWKS settings.
+
+Never commit `.env` files or expose private credentials.
+
+### 5️⃣ Run the Development Server
+
+```bash
+npm run dev
+```
+
+The backend server should start at:
+
+```text
+http://localhost:5000
+```
+
+### 6️⃣ Build for Production
+
+```bash
+npm run build
+```
+
+### 7️⃣ Start Production Server
+
+```bash
+npm start
+```
+
+## 🔑 Demo Credentials
+
+Use these demo accounts to test the API and role-based functionality.
+
+| Role | Email | Password |
+|---|---|---|
+| Admin | [Admin Email] | [Admin Password] |
+| Doctor / Operator | [Doctor Email] | [Doctor Password] |
+| Patient | [Patient Email] | [Patient Password] |
+
+*Replace placeholders with dedicated demo credentials. Do not publish private production credentials.*
+
+## 🔗 API Endpoints
+
+The following is an example API structure. Update endpoint names and methods to match your actual implementation.
+
+### 🔐 Authentication & Users
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/auth/register` | Register a user |
+| POST | `/api/auth/login` | User login |
+| GET | `/api/users/me` | Get current user |
+| PATCH | `/api/users/profile` | Update profile |
+| GET | `/api/users` | Get users (Admin) |
+
+### 🩺 Doctors & Departments
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/api/doctors` | Get all specialists |
+| GET | `/api/doctors/:id` | Get specialist details |
+| POST | `/api/doctors` | Create specialist profile |
+| PATCH | `/api/doctors/:id` | Update specialist profile |
+| GET | `/api/departments` | Get departments |
+| POST | `/api/departments` | Create department (Admin) |
+
+### 📅 Consultation Slots
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/slots` | Create consultation slot |
+| GET | `/api/slots` | Get available slots |
+| PATCH | `/api/slots/:id` | Update slot |
+| DELETE | `/api/slots/:id` | Delete slot |
+
+### 📋 Appointments
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/appointments` | Book appointment |
+| GET | `/api/appointments` | Get appointments |
+| GET | `/api/appointments/:id` | Get appointment details |
+| PATCH | `/api/appointments/:id` | Update appointment |
+| PATCH | `/api/appointments/:id/cancel` | Cancel eligible appointment |
+
+### 💳 Payments
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/payments/create-checkout-session` | Create Stripe Checkout Session |
+| POST | `/api/payments/webhook` | Handle Stripe webhook events |
+| GET | `/api/payments/history` | Get payment history |
+
+### 📊 Operator Analytics
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/api/analytics/operator` | Get operator analytics |
+
+### 🛡️ Admin
+
+| Method | Endpoint | Description |
+|---|---|---|
+| GET | `/api/admin/users` | Manage users |
+| GET | `/api/admin/doctors` | Review doctor applications |
+| PATCH | `/api/admin/doctors/:id/verify` | Update verification status |
+| GET | `/api/admin/analytics` | Get platform analytics |
+| GET | `/api/admin/transactions` | View transactions |
+
+### 🤖 AI Health Assistant
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/ai/assistant` | Generate preliminary health guidance |
+
+### 📩 Contact & Support
+
+| Method | Endpoint | Description |
+|---|---|---|
+| POST | `/api/contact` | Submit support request |
+| GET | `/api/admin/support-tickets` | Manage support tickets |
+
+*These endpoints are documentation examples, not a claim that every route has already been implemented.*
+
+## 🗄️ Database Collections
+
+The application may use the following MongoDB collections:
+
+| Collection | Purpose |
+|---|---|
+| `users` | User accounts and roles |
+| `doctors` | Specialist profiles and verification |
+| `departments` | Medical departments |
+| `slots` | Consultation availability |
+| `appointments` | Patient appointment records |
+| `payments` | Payment and transaction records |
+| `prescriptions` | Digital prescriptions |
+| `consultationNotes` | Consultation records |
+| `supportTickets` | Contact and support requests |
+| `savedSpecialists` | Patient's saved specialists |
+
+## ⚙️ Important Backend Challenges
+
+### 1️⃣ Operator Analytics
+
+**Endpoint:** `GET /api/analytics/operator`
+
+Use MongoDB aggregation pipelines with:
+
+- `$match`
+- `$group`
+- `$project`
+
+The endpoint should calculate:
+
+- Total revenue.
+- Monthly appointment volume.
+- Average patient ratings per doctor.
+
+### 2️⃣ Slot Collision & Double Booking Prevention
+
+Before confirming an appointment:
+
+- Verify the doctor ID.
+- Verify the consultation date and time.
+- Check whether the slot is already booked.
+- Reject conflicting bookings.
+- Use appropriate database constraints or transactions to handle concurrent booking requests safely.
+
+### 3️⃣ JWT Role-Based Middleware
+
+Protect the following API groups:
+
+- `/api/appointments`
+- `/api/slots`
+- `/api/admin/*`
+
+The middleware must:
+
+- Validate the authentication token.
+- Identify the authenticated user.
+- Check the user's role.
+- Return `401 Unauthorized` for unauthenticated requests.
+- Return `403 Forbidden` for unauthorized roles.
+
+### 4️⃣ Compound Doctor Search
+
+The doctor search API should support:
+
+- Department filtering.
+- Minimum consultation fee.
+- Maximum consultation fee.
+- Location filtering.
+- Sorting.
+- Server-side pagination using `.skip()` and `.limit()`.
+
+## 🔒 Security
+
+- Store secrets in environment variables.
+- Validate all incoming requests.
+- Verify JWTs on protected endpoints.
+- Enforce role-based permissions.
+- Prevent unauthorized access to patient records.
+- Verify Stripe webhook signatures.
+- Never trust client-side payment status.
+- Handle errors consistently.
+- Prevent duplicate bookings and slot conflicts.
+- Keep AI provider API keys on the server.
+
+## 🧪 Testing
+
+Test the following before deployment:
+
+- Authentication and authorization.
+- Role-based API access.
+- Doctor search and filtering.
+- Slot creation and availability.
+- Appointment booking and cancellation.
+- Double booking prevention.
+- Stripe payment and webhook verification.
+- Operator analytics.
+- Admin operations.
+- AI assistant API.
+- Input validation and error handling.
+
+## 🚀 Deployment
+
+The backend API is designed to be deployed on **Vercel**.
+
+**Before Deployment:**
+
+1. Configure MongoDB Atlas.
+2. Add production environment variables.
+3. Configure the frontend origin in CORS.
+4. Configure authentication and JWT verification.
+5. Configure Stripe webhook URL and signing secret.
+6. Configure AI provider credentials.
+7. Test all production API endpoints.
+8. Verify database connectivity and deployment logs.
+
+## 👩‍💻 Author
+
+**Tahera Akter**
+
+- GitHub: [TaheraScript](https://github.com/TaheraScript)
+- LinkedIn: [Tahera Akter](https://www.linkedin.com/in/taherascript/)
+- Portfolio: [Visit Portfolio](https://portfolio-tahera-akter.vercel.app/)
+
+---
+
+**🏥 WeCare — Making Healthcare More Accessible.**
+
+
 ## Test Credentials
 
 | Role | Email | Password |
 | --- | --- | --- |
-| Admin | `admin@caresync.com` | `Admin@1234` |
-| Doctor / Operator | `doctor@wecare.health` | `Doctor@1234` |
-| Patient | `patient@wecare.health` | `Patient@1234` |
+| Admin | `admin1@gmail.com` | `Ab123456` |
+| Doctor / Operator | `operator1@gmail.com` | `Ab123456` |
+| Patient | `patient1@gmail.com` | `Ab123456` |
 
 The operator account has a verified Cardiology doctor profile with upcoming consultation slots. Admin accounts cannot be created through public registration; use the seeded admin account above.
 
