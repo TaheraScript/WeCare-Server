@@ -1,17 +1,3 @@
-# WeCare Server
-
-## Overview
-
-WeCare Server is the backend API for the WeCare healthcare platform. It provides authentication, role-based authorization, doctor/specialist profiles, department and specialty management, appointment slot scheduling, patient appointment booking, consultation records, digital prescriptions, analytics, Stripe payments, AI-assisted health guidance, support tickets, and saved specialists.
-
-The entire server implementation is intentionally kept in the root `index.ts` file so the project can be deployed to Vercel as a single Express serverless entrypoint.
-
-- **Production API:** `https://we-care-server-murex.vercel.app`
-- **Health check:** `https://we-care-server-murex.vercel.app/api/v1/health`
-- **Production frontend:** `https://we-care-gamma-bay.vercel.app`
-- **Production CORS origin configured for:** `https://we-care-gamma-bay.vercel.app`
-
-
 # 🏥 WeCare — Server
 
 **Backend API for WeCare — A Next-Gen Telehealth & Specialist Care Booking Platform**
